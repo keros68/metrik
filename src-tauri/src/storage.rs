@@ -32,10 +32,11 @@ pub const PARSER_VERSION: i64 = 7;
 /// Kimi 9 重扫历史会话，清掉旧版把 `turn.step.interrupted` 字符串 `message` 误判为脏行的陈旧标记。
 /// Kimi 10 从配对的请求记录补齐首 token 延迟和流式耗时。
 /// Hermes 8 重扫 Hermes 来源，让所有用量回到实际执行工具，不再按套餐路由拆卡。
+/// Codex 9 重扫 Codex 来源，扣除分页继承会话（`history_base`）首条累计快照里的历史基线。
 pub fn parser_version_for(adapter: &str) -> i64 {
     match adapter {
-        "codex" | "zcode" | "hermes" | "opencode" => 8,
-        "pi" => 9,
+        "zcode" | "hermes" | "opencode" => 8,
+        "codex" | "pi" => 9,
         "kimi" => 10,
         "antigravity" => 12,
         _ => PARSER_VERSION,
