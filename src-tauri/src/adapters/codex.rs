@@ -26,6 +26,7 @@ struct Checkpoint {
     current_cwd: Option<String>,
     previous: Option<TokenVector>,
     in_fork_replay: bool,
+    inherited_history_base: bool,
     pending_events: Vec<PendingEvent>,
     quotas: Vec<QuotaSample>,
     diagnostics: ScanDiagnostics,
@@ -45,6 +46,7 @@ struct CodexPayload {
     payload_type: Option<String>,
     id: Option<String>,
     forked_from_id: Option<String>,
+    history_base: Option<serde_json::Value>,
     model: Option<String>,
     cwd: Option<String>,
     info: Option<TokenInfo>,
@@ -102,6 +104,59 @@ impl RawTokenUsage {
             && self.reasoning_output_tokens == 0
             && self.total_tokens > 0
             && model_context_window == Some(self.total_tokens)
+    }
+
+    fn to_token_vector(&self) -> TokenVector {
+        let input = self.input_tokens.max(0);
+        let cached = self.cached_input_tokens.max(0).min(input);
+        TokenVector {
+            input_uncached: input - cached,
+            cache_read: cached,
+            cache_write: 0,
+            output: self.output_tokens.max(0),
+            reasoning_output: self.reasoning_output_tokens.max(0),
+        }
+    }
+
+    /// 校验分页继承会话首条快照里的 `last_token_usage`：必须非占位、各分量非负、
+    /// 口径自检通过且分量不超过累计快照 `current`（等价于继承基线无负分量）。
+    fn validated_inherited_last(
+        &self,
+        current: &TokenVector,
+        context_window: Option<i64>,
+    ) -> Option<TokenVector> {
+        if self.is_context_window_placeholder(context_window) {
+            return None;
+        }
+        if self.input_tokens < 0
+            || self.cached_input_tokens < 0
+            || self.cached_input_tokens > self.input_tokens
+            || self.output_tokens < 0
+            || self.reasoning_output_tokens < 0
+        {
+            return None;
+        }
+        let last = self.to_token_vector();
+        if last.disagrees_with_reported_total(self.total_tokens) {
+            return None;
+        }
+        if last.input_uncached > current.input_uncached
+            || last.cache_read > current.cache_read
+            || last.cache_write > current.cache_write
+            || last.output > current.output
+            || last.reasoning_output > current.reasoning_output
+        {
+            return None;
+        }
+        Some(last)
+    }
+}
+
+fn has_history_base(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::Object(map)) => !map.is_empty(),
+        Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
+        _ => false,
     }
 }
 
@@ -201,6 +256,7 @@ impl CodexAdapter {
             mut current_cwd,
             mut previous,
             mut in_fork_replay,
+            mut inherited_history_base,
             mut pending_events,
             mut quotas,
             mut diagnostics,
@@ -223,6 +279,7 @@ impl CodexAdapter {
                     current_cwd: None,
                     previous: None,
                     in_fork_replay: false,
+                    inherited_history_base: false,
                     pending_events: Vec::new(),
                     quotas: Vec::new(),
                     diagnostics: ScanDiagnostics::default(),
@@ -242,6 +299,7 @@ impl CodexAdapter {
                     current_cwd,
                     previous,
                     in_fork_replay,
+                    inherited_history_base,
                     pending_events,
                     quotas,
                     diagnostics,
@@ -281,6 +339,9 @@ impl CodexAdapter {
                     if non_empty(payload.forked_from_id).is_some() {
                         in_fork_replay = true;
                     }
+                    if has_history_base(payload.history_base.as_ref()) {
+                        inherited_history_base = true;
+                    }
                     if let Some(model) = non_empty(payload.model) {
                         current_model = Some(model);
                     }
@@ -309,20 +370,29 @@ impl CodexAdapter {
                         .total_token_usage
                         .filter(|total| !total.is_context_window_placeholder(context_window));
                     if let (Some(timestamp), Some(total)) = (occurred_at_ms, usage) {
-                        let input = total.input_tokens.max(0);
-                        let cached = total.cached_input_tokens.max(0).min(input);
-                        let current = TokenVector {
-                            input_uncached: input - cached,
-                            cache_read: cached,
-                            cache_write: 0,
-                            output: total.output_tokens.max(0),
-                            reasoning_output: total.reasoning_output_tokens.max(0),
-                        };
+                        let current = total.to_token_vector();
                         // 口径自检对累计快照做，不对增量做：来源报的也是累计值。
                         if current.disagrees_with_reported_total(total.total_tokens) {
                             diagnostics.total_mismatches += 1;
                         }
-                        let delta = current.positive_delta(previous.as_ref());
+                        // 分页继承会话（session_meta.history_base）不在本文件重放旧
+                        // token_count，但首条 total_token_usage 已含继承基线。用校验通过的
+                        // last_token_usage 作为首笔增量，并将 previous 推进到累计快照 current。
+                        let (delta, baseline_adjusted) = if !in_fork_replay
+                            && previous.is_none()
+                            && inherited_history_base
+                        {
+                            if let Some(last) = info.last_token_usage.as_ref().and_then(|last| {
+                                last.validated_inherited_last(&current, context_window)
+                            }) {
+                                let adjusted = last != current;
+                                (last, adjusted)
+                            } else {
+                                (current.positive_delta(previous.as_ref()), false)
+                            }
+                        } else {
+                            (current.positive_delta(previous.as_ref()), false)
+                        };
                         // A missed group of requests cannot select one pricing tier.
                         let request_input_tokens =
                             info.last_token_usage.as_ref().and_then(|last| {
@@ -336,14 +406,30 @@ impl CodexAdapter {
                         // live delta only counts the fork's own increment.
                         previous = Some(current.clone());
                         if !in_fork_replay && delta.processed() > 0 && timestamp >= cutoff_ms {
-                            let fingerprint = format!(
-                                "{timestamp}:{}:{}:{}:{}:{}",
-                                current.input_uncached,
-                                current.cache_read,
-                                current.cache_write,
-                                current.output,
-                                current.reasoning_output
-                            );
+                            let fingerprint = if baseline_adjusted {
+                                format!(
+                                    "{timestamp}:{}:{}:{}:{}:{}:delta:{}:{}:{}:{}:{}",
+                                    current.input_uncached,
+                                    current.cache_read,
+                                    current.cache_write,
+                                    current.output,
+                                    current.reasoning_output,
+                                    delta.input_uncached,
+                                    delta.cache_read,
+                                    delta.cache_write,
+                                    delta.output,
+                                    delta.reasoning_output,
+                                )
+                            } else {
+                                format!(
+                                    "{timestamp}:{}:{}:{}:{}:{}",
+                                    current.input_uncached,
+                                    current.cache_read,
+                                    current.cache_write,
+                                    current.output,
+                                    current.reasoning_output
+                                )
+                            };
                             let model = event_model.or_else(|| current_model.clone());
                             pending_events.push(PendingEvent {
                                 fingerprint,
@@ -895,6 +981,351 @@ mod tests {
                 Some("gpt-6".to_string()),
             ]
         );
+        std::fs::remove_file(temp).ok();
+    }
+
+    #[test]
+    fn paginated_history_base_excludes_inherited_total_from_first_snapshot() {
+        let temp = std::env::temp_dir().join(format!(
+            "metrik-codex-paginated-single-{}.jsonl",
+            std::process::id()
+        ));
+        let body = concat!(
+            r#"{"timestamp":"2026-11-30T02:00:00Z","type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000001","history_mode":"paginated","history_base":{"thread_id":"00000000-0000-4000-8000-000000000002","end_ordinal_exclusive":100,"end_byte_offset":1000}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-30T02:00:01Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-30T02:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000100,"cached_input_tokens":950080,"output_tokens":10,"total_tokens":1000110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"total_tokens":110}}}}"#,
+            "\n",
+            // 紧随一条重复累计快照，不应二次记账。
+            r#"{"timestamp":"2026-11-30T02:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000100,"cached_input_tokens":950080,"output_tokens":10,"total_tokens":1000110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"total_tokens":110}}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-30T02:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000220,"cached_input_tokens":950176,"output_tokens":15,"total_tokens":1000235},"last_token_usage":{"input_tokens":120,"cached_input_tokens":96,"output_tokens":5,"total_tokens":125}}}}"#,
+            "\n",
+        );
+        std::fs::write(&temp, body).unwrap();
+        let candidate = SourceCandidate {
+            source_id: "paginated-single".into(),
+            path: temp.clone(),
+            size: temp.metadata().unwrap().len(),
+            mtime_ns: 1,
+        };
+
+        let parsed = CodexAdapter::with_roots(vec![])
+            .parse(&candidate, i64::MIN)
+            .unwrap();
+
+        assert_eq!(parsed.diagnostics.total_mismatches, 0);
+        assert!(!parsed.diagnostics.is_partial());
+        assert_eq!(parsed.source.events.len(), 2);
+        assert_eq!(
+            parsed.source.events[0].tokens,
+            TokenVector {
+                input_uncached: 20,
+                cache_read: 80,
+                cache_write: 0,
+                output: 10,
+                reasoning_output: 0,
+            }
+        );
+        assert_eq!(parsed.source.events[0].tokens.processed(), 110);
+        assert_eq!(parsed.source.events[0].request_input_tokens, Some(100));
+        assert_eq!(
+            parsed.source.events[1].tokens,
+            TokenVector {
+                input_uncached: 24,
+                cache_read: 96,
+                cache_write: 0,
+                output: 5,
+                reasoning_output: 0,
+            }
+        );
+        assert_eq!(parsed.source.events[1].tokens.processed(), 125);
+        assert_eq!(parsed.source.events[1].request_input_tokens, Some(120));
+        assert_eq!(
+            parsed
+                .source
+                .events
+                .iter()
+                .map(|event| event.tokens.processed())
+                .sum::<i64>(),
+            235
+        );
+        std::fs::remove_file(temp).ok();
+    }
+
+    #[test]
+    fn multiple_paginated_rollouts_with_token_usage_records_sum_without_base_or_duplication() {
+        let files = [
+            (
+                "file1",
+                concat!(
+                    r#"{"timestamp":"2026-11-30T02:00:10Z","type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000001","history_mode":"paginated","history_base":{"thread_id":"00000000-0000-4000-8000-000000000011","end_ordinal_exclusive":100,"end_byte_offset":1000}}}"#,
+                    "\n",
+                    r#"{"timestamp":"2026-11-30T02:00:11Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#,
+                    "\n",
+                    r#"{"timestamp":"2026-11-30T02:00:12Z","type":"token_usage_record","payload":{"thread_id":"00000000-0000-4000-8000-000000000001","turn_id":"00000000-0000-4000-8000-000000000021","session_id":"00000000-0000-4000-8000-000000000001","root_turn_id":"00000000-0000-4000-8000-000000000021","response_id":"resp_synthetic_1","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110},"turn_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110},"thread_token_usage":{"input_tokens":1000090,"cached_input_tokens":950080,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":1000110}}}"#,
+                    "\n",
+                    r#"{"timestamp":"2026-11-30T02:00:13Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000090,"cached_input_tokens":950080,"output_tokens":20,"reasoning_output_tokens":0,"total_tokens":1000110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"reasoning_output_tokens":0,"total_tokens":110}}}}"#,
+                    "\n",
+                ),
+                110,
+            ),
+            (
+                "file2",
+                concat!(
+                    r#"{"timestamp":"2026-11-30T02:00:20Z","type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000002","history_mode":"paginated","history_base":{"thread_id":"00000000-0000-4000-8000-000000000012","end_ordinal_exclusive":100,"end_byte_offset":1000}}}"#,
+                    "\n",
+                    r#"{"timestamp":"2026-11-30T02:00:21Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#,
+                    "\n",
+                    r#"{"timestamp":"2026-11-30T02:00:22Z","type":"token_usage_record","payload":{"thread_id":"00000000-0000-4000-8000-000000000002","turn_id":"00000000-0000-4000-8000-000000000022","session_id":"00000000-0000-4000-8000-000000000002","root_turn_id":"00000000-0000-4000-8000-000000000022","response_id":"resp_synthetic_2","usage":{"input_tokens":120,"cached_input_tokens":96,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":125},"turn_token_usage":{"input_tokens":120,"cached_input_tokens":96,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":125},"thread_token_usage":{"input_tokens":1000110,"cached_input_tokens":950096,"output_tokens":15,"reasoning_output_tokens":0,"total_tokens":1000125}}}"#,
+                    "\n",
+                    r#"{"timestamp":"2026-11-30T02:00:23Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000110,"cached_input_tokens":950096,"output_tokens":15,"reasoning_output_tokens":0,"total_tokens":1000125},"last_token_usage":{"input_tokens":120,"cached_input_tokens":96,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":125}}}}"#,
+                    "\n",
+                ),
+                125,
+            ),
+        ];
+
+        let adapter = CodexAdapter::with_roots(vec![]);
+        let mut total_tokens = 0;
+        for (name, body, expected) in files {
+            let temp = std::env::temp_dir().join(format!(
+                "metrik-codex-paginated-{name}-{}.jsonl",
+                std::process::id()
+            ));
+            std::fs::write(&temp, body).unwrap();
+            let candidate = SourceCandidate {
+                source_id: format!("paginated-{name}"),
+                path: temp.clone(),
+                size: temp.metadata().unwrap().len(),
+                mtime_ns: 1,
+            };
+            let parsed = adapter.parse(&candidate, i64::MIN).unwrap();
+            assert_eq!(parsed.source.events.len(), 1);
+            assert_eq!(parsed.source.events[0].tokens.processed(), expected);
+            total_tokens += parsed.source.events[0].tokens.processed();
+            std::fs::remove_file(temp).ok();
+        }
+        assert_eq!(total_tokens, 235);
+    }
+
+    #[test]
+    fn fresh_session_and_zero_last_paginated_baseline_keep_exact_deltas() {
+        let parse = |name: &str, body: &str| {
+            let temp = std::env::temp_dir().join(format!(
+                "metrik-codex-paginated-edge-{name}-{}.jsonl",
+                std::process::id()
+            ));
+            std::fs::write(&temp, body).unwrap();
+            let candidate = SourceCandidate {
+                source_id: format!("edge-{name}"),
+                path: temp.clone(),
+                size: temp.metadata().unwrap().len(),
+                mtime_ns: 1,
+            };
+            let parsed = CodexAdapter::with_roots(vec![])
+                .parse(&candidate, i64::MIN)
+                .unwrap();
+            std::fs::remove_file(temp).ok();
+            parsed
+        };
+
+        // 首条 total == last 的新会话：不受影响，也不附加 delta 后缀。
+        let fresh = parse(
+            "fresh",
+            concat!(
+                r#"{"timestamp":"2026-11-30T02:00:00Z","type":"session_meta","payload":{"id":"fresh-1","history_mode":"paginated"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-30T02:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"total_tokens":110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"total_tokens":110}}}}"#,
+                "\n",
+            ),
+        );
+        assert_eq!(fresh.source.events.len(), 1);
+        assert_eq!(fresh.source.events[0].tokens.processed(), 110);
+        assert!(!fresh.source.events[0].event_key.contains(":delta:"));
+
+        // 带 history_base 但首条快照 last 为全 0（只同步了继承基线）：不落空账，
+        // 只推进基线，第二条精准记差值。
+        let zero_first = parse(
+            "zero-first",
+            concat!(
+                r#"{"timestamp":"2026-11-30T02:00:00Z","type":"session_meta","payload":{"id":"zero-1","history_mode":"paginated","history_base":{"thread_id":"prev-1","end_ordinal_exclusive":50}}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-30T02:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500000,"cached_input_tokens":450000,"output_tokens":100,"total_tokens":500100},"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"total_tokens":0}}}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-30T02:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":500120,"cached_input_tokens":450096,"output_tokens":105,"total_tokens":500225},"last_token_usage":{"input_tokens":120,"cached_input_tokens":96,"output_tokens":5,"total_tokens":125}}}}"#,
+                "\n",
+            ),
+        );
+        assert_eq!(zero_first.source.events.len(), 1);
+        assert_eq!(zero_first.source.events[0].tokens.processed(), 125);
+
+        // 同时带 forked_from_id 与 history_base 且 turn_context 前无回放：仍扣除继承基线。
+        let fork_paginated = parse(
+            "fork-paginated",
+            concat!(
+                r#"{"timestamp":"2026-11-30T02:00:00Z","type":"session_meta","payload":{"id":"fork-p","forked_from_id":"parent-p","history_mode":"paginated","history_base":{"thread_id":"parent-p","end_ordinal_exclusive":50}}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-30T02:00:01Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-11-30T02:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000100,"cached_input_tokens":950080,"output_tokens":10,"total_tokens":1000110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"total_tokens":110}}}}"#,
+                "\n",
+            ),
+        );
+        assert_eq!(fork_paginated.source.events.len(), 1);
+        assert_eq!(fork_paginated.source.events[0].tokens.processed(), 110);
+    }
+
+    #[test]
+    fn paginated_history_base_survives_checkpoint_resume_and_replaces_legacy_ledger_idempotently() {
+        let temp = std::env::temp_dir().join(format!(
+            "metrik-codex-paginated-rescan-{}.jsonl",
+            std::process::id()
+        ));
+        let mut file = File::create(&temp).unwrap();
+        writeln!(
+            file,
+            r#"{{"timestamp":"2026-11-30T02:00:00Z","type":"session_meta","payload":{{"id":"paginated-rescan","history_mode":"paginated","history_base":{{"thread_id":"parent-1","end_ordinal_exclusive":100,"end_byte_offset":1000}}}}}}"#
+        )
+        .unwrap();
+        // 塞入空行，让 parse_until 在读完 session_meta 后挂起并验证 Checkpoint 保留标记。
+        for _ in 0..4_000 {
+            writeln!(file).unwrap();
+        }
+        writeln!(
+            file,
+            r#"{{"timestamp":"2026-11-30T02:00:01Z","type":"turn_context","payload":{{"model":"gpt-6.2-sol"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            file,
+            r#"{{"timestamp":"2026-11-30T02:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":1000100,"cached_input_tokens":950080,"output_tokens":10,"total_tokens":1000110}},"last_token_usage":{{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"total_tokens":110}}}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            file,
+            r#"{{"timestamp":"2026-11-30T02:00:03Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":1000220,"cached_input_tokens":950176,"output_tokens":15,"total_tokens":1000235}},"last_token_usage":{{"input_tokens":120,"cached_input_tokens":96,"output_tokens":5,"total_tokens":125}}}}}}}}"#
+        )
+        .unwrap();
+        drop(file);
+
+        let candidate = SourceCandidate {
+            source_id: "paginated-rescan-source".into(),
+            path: temp.clone(),
+            size: temp.metadata().unwrap().len(),
+            mtime_ns: 1,
+        };
+        let adapter = CodexAdapter::with_roots(vec![]);
+        assert!(adapter
+            .parse_until(&candidate, i64::MIN, Instant::now())
+            .unwrap()
+            .is_none());
+        let resumed = adapter
+            .parse_until(
+                &candidate,
+                i64::MIN,
+                Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.source.events.len(), 2);
+        assert_eq!(resumed.source.events[0].tokens.processed(), 110);
+        assert_eq!(resumed.source.events[1].tokens.processed(), 125);
+
+        // 模拟旧版 parser_version=8 曾把整笔 1,000,110 写入账本（甚至被主路径与归档副本同时引用）。
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        crate::schema::ensure_schema(&connection).unwrap();
+        let ts1 = timestamp_str_ms(Some("2026-11-30T02:00:02Z")).unwrap();
+        let ts2 = timestamp_str_ms(Some("2026-11-30T02:00:03Z")).unwrap();
+        let legacy_events = vec![
+            UsageEvent::new(
+                "codex",
+                format!("paginated-rescan:{ts1}:50020:950080:0:10:0"),
+                ts1,
+                "paginated-rescan".into(),
+                Some("gpt-6.2-sol".into()),
+                TokenVector {
+                    input_uncached: 50_020,
+                    cache_read: 950_080,
+                    cache_write: 0,
+                    output: 10,
+                    reasoning_output: 0,
+                },
+                "cumulative_delta",
+            ),
+            resumed.source.events[1].clone(),
+        ];
+        let legacy_primary = ParsedSource {
+            source_id: candidate.source_id.clone(),
+            adapter_id: "codex",
+            locator: temp.clone(),
+            logical_key: "paginated-rescan".into(),
+            size: candidate.size,
+            mtime_ns: candidate.mtime_ns,
+            events: legacy_events.clone(),
+            quotas: Vec::new(),
+        };
+        let legacy_archived = ParsedSource {
+            source_id: "paginated-rescan-archived".into(),
+            adapter_id: "codex",
+            locator: temp.clone(),
+            logical_key: "paginated-rescan".into(),
+            size: candidate.size,
+            mtime_ns: candidate.mtime_ns,
+            events: legacy_events,
+            quotas: Vec::new(),
+        };
+        crate::storage::replace_source(&mut connection, &legacy_primary, 0).unwrap();
+        crate::storage::replace_source(&mut connection, &legacy_archived, 0).unwrap();
+        // 回退到旧解析版本 8，确认两个来源都会被判定需要重扫。
+        connection
+            .execute(
+                "UPDATE scan_source SET parser_version = 8 WHERE adapter_id = 'codex'",
+                [],
+            )
+            .unwrap();
+        assert!(!crate::storage::source_is_current(
+            &connection,
+            &candidate.source_id,
+            candidate.size,
+            candidate.mtime_ns,
+            0,
+        )
+        .unwrap());
+
+        // 两个来源按新解析器重扫，不能触发 event identity collision，旧 1,000,110 孤儿行应被清掉。
+        crate::storage::replace_source(&mut connection, &resumed.source, 0).unwrap();
+        let archived_new = ParsedSource {
+            source_id: "paginated-rescan-archived".into(),
+            adapter_id: "codex",
+            locator: temp.clone(),
+            logical_key: resumed.source.logical_key.clone(),
+            size: resumed.source.size,
+            mtime_ns: resumed.source.mtime_ns,
+            events: resumed.source.events.clone(),
+            quotas: Vec::new(),
+        };
+        crate::storage::replace_source(&mut connection, &archived_new, 0).unwrap();
+        // 再次重扫验证幂等。
+        crate::storage::replace_source(&mut connection, &resumed.source, 0).unwrap();
+
+        let (count, sum): (i64, i64) = connection
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(processed_tokens), 0) FROM usage_event WHERE adapter_id = 'codex'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((count, sum), (2, 235));
+        let second_ts: i64 = connection
+            .query_row(
+                "SELECT MAX(occurred_at_ms) FROM usage_event WHERE adapter_id = 'codex'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(second_ts, ts2);
         std::fs::remove_file(temp).ok();
     }
 }

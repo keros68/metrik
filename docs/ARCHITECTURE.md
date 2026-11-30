@@ -45,7 +45,7 @@ The `rebuild_local_ledger(period)` command takes the scan lock, clears the four 
 
 ## Event identity
 
-- Codex: session ID plus timestamp and cumulative-token fingerprint.
+- Codex: session ID plus timestamp and cumulative-token fingerprint (with the delta vector appended when a paginated `history_base` session trims an inherited cumulative baseline from its first snapshot).
 - Claude Code: provider message ID only. Request ID and model are validation metadata; a conflict rejects that message and marks partial coverage without poisoning the rest of the source. Session ID remains metadata and does not prevent cross-session deduplication.
 - Kimi: new-format records use the session path plus timestamp and component fingerprint; legacy StatusUpdates use the provider `message_id`. Kimi Work (kimi-desktop) embeds the same kimi-code kernel and writes the same wire.jsonl under its daimon runtime home; its sessions reuse the CLI parser unchanged, with project attribution from `session_index.jsonl` (`sessionId` → `workDir`) instead of `workspaces.json`.
 - OpenCode uses the assistant message ID across legacy JSON and SQLite. V2 reads `session_message` and the directory from `session_v2`. When both SQL schemas contain the same ID, the V1 row owns the event's original timestamp and counts. Native V2 records report visible and reasoning output separately, so their sum is the generated output.
@@ -100,7 +100,7 @@ most once per ledger.
 
 Two sources replay counters that are already ledgered elsewhere. Counting them is the single most expensive class of bug in this system, because the totals stay plausible:
 
-- **Codex fork/subagent rollouts** carry `session_meta.forked_from_id` and replay the parent thread's cumulative `token_count` events before their first `turn_context`. Those counters belong to the parent session. The adapter skips them while still advancing the delta baseline, so the fork's first live delta counts only its own increment.
+- **Codex fork/subagent and paginated rollouts**: fork/subagent rollouts carry `session_meta.forked_from_id` and replay the parent thread's cumulative `token_count` events before their first `turn_context`; the adapter skips them while still advancing the delta baseline, so the fork's first live delta counts only its own increment. Paginated continuation rollouts carry `session_meta.history_base` without replaying old `token_count` lines, yet their first `total_token_usage` already includes the inherited cumulative total; when that first snapshot carries a valid `last_token_usage` within `total_token_usage`, the adapter records only `last_token_usage` and advances the cumulative baseline to `total_token_usage`. Codex parser revision 9 rescans retained Codex sources to remove previously inflated inherited baselines.
 - **Kimi** emits both `usageScope: "turn"` (a single turn's delta) and `usageScope: "session"` (the running session total). Only `turn` records are counted.
 
 Primary `usage_event.source_seq` and the `event_extra_source` overflow table allow the same logical event to be seen in more than one source without being counted twice. Progressive Claude usage updates merge component-wise maxima; non-Claude identity collisions still fail hard.
