@@ -27,6 +27,7 @@ struct Checkpoint {
     previous: Option<TokenVector>,
     in_fork_replay: bool,
     inherited_history_base: bool,
+    per_request_records: bool,
     pending_events: Vec<PendingEvent>,
     quotas: Vec<QuotaSample>,
     diagnostics: ScanDiagnostics,
@@ -51,6 +52,9 @@ struct CodexPayload {
     cwd: Option<String>,
     info: Option<TokenInfo>,
     rate_limits: Option<RateLimits>,
+    /// `token_usage_record`：一次响应的 Responses API 用量，`response_id` 是它的身份。
+    response_id: Option<String>,
+    usage: Option<RawTokenUsage>,
 }
 
 /// 一条待落账的增量：同一轮里模型和工作目录都可能变，所以随事件一起暂存。
@@ -257,6 +261,7 @@ impl CodexAdapter {
             mut previous,
             mut in_fork_replay,
             mut inherited_history_base,
+            mut per_request_records,
             mut pending_events,
             mut quotas,
             mut diagnostics,
@@ -280,6 +285,7 @@ impl CodexAdapter {
                     previous: None,
                     in_fork_replay: false,
                     inherited_history_base: false,
+                    per_request_records: false,
                     pending_events: Vec::new(),
                     quotas: Vec::new(),
                     diagnostics: ScanDiagnostics::default(),
@@ -300,6 +306,7 @@ impl CodexAdapter {
                     previous,
                     in_fork_replay,
                     inherited_history_base,
+                    per_request_records,
                     pending_events,
                     quotas,
                     diagnostics,
@@ -377,22 +384,23 @@ impl CodexAdapter {
                         }
                         // 分页继承会话（session_meta.history_base）不在本文件重放旧
                         // token_count，但首条 total_token_usage 已含继承基线。用校验通过的
-                        // last_token_usage 作为首笔增量，并将 previous 推进到累计快照 current。
-                        let (delta, baseline_adjusted) = if !in_fork_replay
-                            && previous.is_none()
-                            && inherited_history_base
-                        {
-                            if let Some(last) = info.last_token_usage.as_ref().and_then(|last| {
-                                last.validated_inherited_last(&current, context_window)
-                            }) {
-                                let adjusted = last != current;
-                                (last, adjusted)
+                        // last_token_usage 作为首笔增量；last 不可信时（如压缩后
+                        // recompute_token_usage 写入的上下文估算：分量全 0、total 为估算值）
+                        // 整条视为基线，不入账。两种情况都把 previous 推进到累计快照 current。
+                        let (delta, baseline_adjusted) =
+                            if !in_fork_replay && previous.is_none() && inherited_history_base {
+                                match info.last_token_usage.as_ref().and_then(|last| {
+                                    last.validated_inherited_last(&current, context_window)
+                                }) {
+                                    Some(last) => {
+                                        let adjusted = last != current;
+                                        (last, adjusted)
+                                    }
+                                    None => (TokenVector::default(), false),
+                                }
                             } else {
                                 (current.positive_delta(previous.as_ref()), false)
-                            }
-                        } else {
-                            (current.positive_delta(previous.as_ref()), false)
-                        };
+                            };
                         // A missed group of requests cannot select one pricing tier.
                         let request_input_tokens =
                             info.last_token_usage.as_ref().and_then(|last| {
@@ -405,7 +413,12 @@ impl CodexAdapter {
                         // Replayed counters still advance the baseline so the first
                         // live delta only counts the fork's own increment.
                         previous = Some(current.clone());
-                        if !in_fork_replay && delta.processed() > 0 && timestamp >= cutoff_ms {
+                        // 出现 token_usage_record 后由它逐次入账，累计快照只推进基线。
+                        if !in_fork_replay
+                            && !per_request_records
+                            && delta.processed() > 0
+                            && timestamp >= cutoff_ms
+                        {
                             let fingerprint = if baseline_adjusted {
                                 format!(
                                     "{timestamp}:{}:{}:{}:{}:{}:delta:{}:{}:{}:{}:{}",
@@ -452,6 +465,43 @@ impl CodexAdapter {
                                 timestamp,
                                 "Codex 日志配额快照",
                             ));
+                        }
+                    }
+                }
+                // Codex 为每次带用量的响应写一条 token_usage_record（fork 子会话不继承
+                // 父会话的记录）。远程压缩请求只写这条记录、不进 total_token_usage，
+                // 因此出现记录后改按记录逐次入账，同一请求随后的 token_count 不再记账。
+                "token_usage_record" if !in_fork_replay => {
+                    if let Some(usage) = payload.usage {
+                        per_request_records = true;
+                        let tokens = usage.to_token_vector();
+                        if tokens.disagrees_with_reported_total(usage.total_tokens) {
+                            diagnostics.total_mismatches += 1;
+                        }
+                        let timestamp = timestamp_str_ms(record.timestamp.as_deref());
+                        if let Some(timestamp) = timestamp
+                            .filter(|timestamp| *timestamp >= cutoff_ms && tokens.processed() > 0)
+                        {
+                            let fingerprint = match non_empty(payload.response_id) {
+                                Some(response_id) => format!("{timestamp}:response:{response_id}"),
+                                None => format!(
+                                    "{timestamp}:usage:{}:{}:{}:{}:{}",
+                                    tokens.input_uncached,
+                                    tokens.cache_read,
+                                    tokens.cache_write,
+                                    tokens.output,
+                                    tokens.reasoning_output
+                                ),
+                            };
+                            pending_events.push(PendingEvent {
+                                fingerprint,
+                                timestamp,
+                                model: non_empty(payload.model).or_else(|| current_model.clone()),
+                                tokens,
+                                cwd: current_cwd.clone(),
+                                request_input_tokens: (usage.input_tokens >= 0)
+                                    .then_some(usage.input_tokens),
+                            });
                         }
                     }
                 }
@@ -1175,6 +1225,168 @@ mod tests {
         );
         assert_eq!(fork_paginated.source.events.len(), 1);
         assert_eq!(fork_paginated.source.events[0].tokens.processed(), 110);
+    }
+
+    /// #323 复现：分页继承后紧接远程压缩。压缩请求只写 token_usage_record，随后的
+    /// token_count 沿用父会话累计值，last 是 recompute_token_usage 的上下文估算。
+    fn inherited_compaction_rollout(with_records: bool) -> String {
+        let meta = r#"{"timestamp":"2026-12-01T11:53:20Z","type":"session_meta","payload":{"id":"child-1","history_mode":"paginated","history_base":{"thread_id":"parent-1","end_ordinal_exclusive":900,"end_byte_offset":123456}}}"#;
+        let turn = r#"{"timestamp":"2026-12-01T11:53:21Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#;
+        let record = |ts: &str, id: &str, input: i64, cached: i64, output: i64| {
+            format!(
+                r#"{{"timestamp":"{ts}","type":"token_usage_record","payload":{{"thread_id":"child-1","turn_id":"t","session_id":"child-1","root_turn_id":"t","response_id":"{id}","model":"gpt-6.2-sol","usage":{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output},"reasoning_output_tokens":0,"total_tokens":{}}},"turn_token_usage":{{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":0}},"thread_token_usage":{{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":0}}}}}}"#,
+                input + output
+            )
+        };
+        let count = |ts: &str, input: i64, cached: i64, output: i64, last: &str| {
+            format!(
+                r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{input},"cached_input_tokens":{cached},"output_tokens":{output},"reasoning_output_tokens":1000000,"total_tokens":{}}},"last_token_usage":{last},"model_context_window":258400}}}}}}"#,
+                input + output
+            )
+        };
+        // 父会话继承边界处的累计值：4,260,000,000 + 10,290,162 = 4,270,290,162。
+        let (input, cached, output) = (4_260_000_000_i64, 4_200_000_000_i64, 10_290_162_i64);
+        let estimate = r#"{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":52630}"#;
+        let last = |i: i64, c: i64, o: i64| {
+            format!(
+                r#"{{"input_tokens":{i},"cached_input_tokens":{c},"output_tokens":{o},"reasoning_output_tokens":0,"total_tokens":{}}}"#,
+                i + o
+            )
+        };
+        let mut lines = vec![meta.to_owned(), turn.to_owned()];
+        if with_records {
+            lines.push(record(
+                "2026-12-01T11:53:29.122Z",
+                "resp_compact",
+                450_000,
+                400_000,
+                3_287,
+            ));
+        }
+        lines.push(count(
+            "2026-12-01T11:53:29.411Z",
+            input,
+            cached,
+            output,
+            estimate,
+        ));
+        if with_records {
+            lines.push(record(
+                "2026-12-01T11:54:00Z",
+                "resp_2",
+                45_000,
+                40_000,
+                991,
+            ));
+        }
+        lines.push(count(
+            "2026-12-01T11:54:00.100Z",
+            input + 45_000,
+            cached + 40_000,
+            output + 991,
+            &last(45_000, 40_000, 991),
+        ));
+        if with_records {
+            lines.push(record(
+                "2026-12-01T11:55:00Z",
+                "resp_3",
+                47_000,
+                44_000,
+                528,
+            ));
+        }
+        lines.push(count(
+            "2026-12-01T11:55:00.100Z",
+            input + 92_000,
+            cached + 84_000,
+            output + 1_519,
+            &last(47_000, 44_000, 528),
+        ));
+        lines.join("\n") + "\n"
+    }
+
+    fn parse_body(name: &str, body: &str) -> ParsedScan {
+        let temp =
+            std::env::temp_dir().join(format!("metrik-codex-{name}-{}.jsonl", std::process::id()));
+        std::fs::write(&temp, body).unwrap();
+        let candidate = SourceCandidate {
+            source_id: name.into(),
+            path: temp.clone(),
+            size: temp.metadata().unwrap().len(),
+            mtime_ns: 1,
+        };
+        let parsed = CodexAdapter::with_roots(vec![])
+            .parse(&candidate, i64::MIN)
+            .unwrap();
+        std::fs::remove_file(temp).ok();
+        parsed
+    }
+
+    #[test]
+    fn inherited_compaction_counts_each_native_request_once() {
+        let parsed = parse_body("inherited-compaction", &inherited_compaction_rollout(true));
+        let processed: Vec<i64> = parsed
+            .source
+            .events
+            .iter()
+            .map(|event| event.tokens.processed())
+            .collect();
+        assert_eq!(processed, vec![453_287, 45_991, 47_528]);
+        assert_eq!(processed.iter().sum::<i64>(), 546_806);
+        assert_eq!(parsed.source.events[0].request_input_tokens, Some(450_000));
+        assert!(parsed.source.events[0]
+            .event_key
+            .ends_with(":response:resp_compact"));
+        assert_eq!(
+            parsed.source.events[1].model.as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        assert!(!parsed.diagnostics.is_partial());
+    }
+
+    #[test]
+    fn inherited_snapshot_with_untrusted_last_is_only_a_baseline() {
+        // 没有 token_usage_record 的同形会话：压缩请求无从得知，但继承累计值绝不入账。
+        let parsed = parse_body("inherited-estimate", &inherited_compaction_rollout(false));
+        let processed: Vec<i64> = parsed
+            .source
+            .events
+            .iter()
+            .map(|event| event.tokens.processed())
+            .collect();
+        assert_eq!(processed, vec![45_991, 47_528]);
+    }
+
+    #[test]
+    fn records_take_over_from_cumulative_snapshots_mid_rollout() {
+        // 旧版 Codex 写的前半段只有 token_count，升级后续写的后半段带 token_usage_record。
+        let body = concat!(
+            r#"{"timestamp":"2026-11-30T02:00:00Z","type":"session_meta","payload":{"id":"upgrade-1"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-30T02:00:01Z","type":"turn_context","payload":{"model":"gpt-6.1-sol"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-30T02:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"total_tokens":110},"last_token_usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":10,"total_tokens":110}}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-30T02:00:03Z","type":"token_usage_record","payload":{"response_id":"resp_a","usage":{"input_tokens":120,"cached_input_tokens":96,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":125}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-11-30T02:00:03.100Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":220,"cached_input_tokens":176,"output_tokens":15,"total_tokens":235},"last_token_usage":{"input_tokens":120,"cached_input_tokens":96,"output_tokens":5,"total_tokens":125}}}}"#,
+            "\n",
+            // 同一请求在快照前后都不会被二次记账；没有记录的快照增量也不再入账。
+            r#"{"timestamp":"2026-11-30T02:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":220,"cached_input_tokens":176,"output_tokens":15,"total_tokens":235},"last_token_usage":{"input_tokens":120,"cached_input_tokens":96,"output_tokens":5,"total_tokens":125}}}}"#,
+            "\n",
+        );
+        let parsed = parse_body("records-upgrade", body);
+        let processed: Vec<i64> = parsed
+            .source
+            .events
+            .iter()
+            .map(|event| event.tokens.processed())
+            .collect();
+        assert_eq!(processed, vec![110, 125]);
+        assert_eq!(
+            parsed.source.events[1].model.as_deref(),
+            Some("gpt-6.1-sol")
+        );
     }
 
     #[test]
