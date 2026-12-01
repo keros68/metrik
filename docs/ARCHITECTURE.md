@@ -45,7 +45,7 @@ The `rebuild_local_ledger(period)` command takes the scan lock, clears the four 
 
 ## Event identity
 
-- Codex: session ID plus timestamp and cumulative-token fingerprint (with the delta vector appended when a paginated `history_base` session trims an inherited cumulative baseline from its first snapshot).
+- Codex: session ID plus timestamp and `response_id` for `token_usage_record` lines; rollouts without those records use timestamp and cumulative-token fingerprint (with the delta vector appended when a paginated `history_base` session trims an inherited cumulative baseline from its first snapshot).
 - Claude Code: provider message ID only. Request ID and model are validation metadata; a conflict rejects that message and marks partial coverage without poisoning the rest of the source. Session ID remains metadata and does not prevent cross-session deduplication.
 - Kimi: new-format records use the session path plus timestamp and component fingerprint; legacy StatusUpdates use the provider `message_id`. Kimi Work (kimi-desktop) embeds the same kimi-code kernel and writes the same wire.jsonl under its daimon runtime home; its sessions reuse the CLI parser unchanged, with project attribution from `session_index.jsonl` (`sessionId` → `workDir`) instead of `workspaces.json`.
 - OpenCode uses the assistant message ID across legacy JSON and SQLite. V2 reads `session_message` and the directory from `session_v2`. When both SQL schemas contain the same ID, the V1 row owns the event's original timestamp and counts. Native V2 records report visible and reasoning output separately, so their sum is the generated output.
@@ -100,7 +100,7 @@ most once per ledger.
 
 Two sources replay counters that are already ledgered elsewhere. Counting them is the single most expensive class of bug in this system, because the totals stay plausible:
 
-- **Codex fork/subagent and paginated rollouts**: fork/subagent rollouts carry `session_meta.forked_from_id` and replay the parent thread's cumulative `token_count` events before their first `turn_context`; the adapter skips them while still advancing the delta baseline, so the fork's first live delta counts only its own increment. Paginated continuation rollouts carry `session_meta.history_base` without replaying old `token_count` lines, yet their first `total_token_usage` already includes the inherited cumulative total; when that first snapshot carries a valid `last_token_usage` within `total_token_usage`, the adapter records only `last_token_usage` and advances the cumulative baseline to `total_token_usage`. Codex parser revision 9 rescans retained Codex sources to remove previously inflated inherited baselines.
+- **Codex fork/subagent and paginated rollouts**: fork/subagent rollouts carry `session_meta.forked_from_id` and replay the parent thread's cumulative `token_count` events before their first `turn_context`; the adapter skips them while still advancing the delta baseline, so the fork's first live delta counts only its own increment. Paginated continuation rollouts carry `session_meta.history_base` without replaying old `token_count` lines, yet their first `total_token_usage` already includes the inherited cumulative total; when that first snapshot carries a valid `last_token_usage` within `total_token_usage`, the adapter records only `last_token_usage`; otherwise the whole snapshot is treated as baseline. Either way the cumulative baseline advances to `total_token_usage`. After a compaction, Codex rewrites `last_token_usage` as a context-size estimate (four zero components, non-zero `total_tokens`), so it is not usage.
 - **Kimi** emits both `usageScope: "turn"` (a single turn's delta) and `usageScope: "session"` (the running session total). Only `turn` records are counted.
 
 Primary `usage_event.source_seq` and the `event_extra_source` overflow table allow the same logical event to be seen in more than one source without being counted twice. Progressive Claude usage updates merge component-wise maxima; non-Claude identity collisions still fail hard.
@@ -113,7 +113,7 @@ processed = input_uncached + cache_read + cache_write + output
 
 `reasoning_output` is stored as an output sub-detail and is not added again. On Pi, `reasoning` is a subset of `output` in the format itself (verified on 833 local rows where `totalTokens == input + output + cacheRead + cacheWrite`); tokscale's Pi parser reaches the same conclusion.
 
-Codex exposes cumulative counters. The adapter records the first snapshot, then positive component deltas. An unchanged cumulative snapshot produces no event.
+Codex writes one `token_usage_record` per response that reports usage, and does not copy the parent's records into child threads. Once a rollout contains such a record, the adapter counts each record's `usage` as one request and `token_count` snapshots only advance the cumulative baseline. Remote compaction requests appear only as records and never enter `total_token_usage`. Rollouts written before these records existed use cumulative counters: the adapter records the first snapshot, then positive component deltas. An unchanged cumulative snapshot produces no event. Codex parser revision 10 rescans retained Codex sources.
 
 Claude Code can repeat and progressively update the same assistant message. The adapter groups by message identity and keeps component-wise maxima.
 
@@ -301,7 +301,7 @@ missing or unreadable ledger is a stderr message with a non-zero exit code.
   the table is wholesale-replaced derived data, so only one stale quota round
   is lost.
 
-SQLite runs in WAL mode with `auto_vacuum = INCREMENTAL` under the operating system's local application-data directory; upgrading a v1 ledger compacts `event_observation`, `event_id`, and `payload_hash` in place and runs a one-time `VACUUM` to reclaim accumulated freelist pages, while daily retention pruning runs bounded `incremental_vacuum`. Source replacement and observation updates are transactional. The shared `PARSER_VERSION` is currently 7, with Codex using parser version 8 while request-level pricing metadata is enriched, Pi using 9 (8 moved Kimi Code and ChatGPT subscription usage to their own cards, 9 backfills request timing), Kimi using 10 to retain first-token and stream timing, Hermes using 8 so all of its usage returns to the executing agent rather than its billing-route cards, Zcode using 8 to backfill completed-response timing, OpenCode using 8 to read V2 request phases, and Antigravity using 12 to read recorded phases and identify documented Orchestrator models. Version changes force retained-history reconciliation.
+SQLite runs in WAL mode with `auto_vacuum = INCREMENTAL` under the operating system's local application-data directory; upgrading a v1 ledger compacts `event_observation`, `event_id`, and `payload_hash` in place and runs a one-time `VACUUM` to reclaim accumulated freelist pages, while daily retention pruning runs bounded `incremental_vacuum`. Source replacement and observation updates are transactional. The shared `PARSER_VERSION` is currently 7, with Codex using parser version 10 to count per-response usage records, Pi using 9 (8 moved Kimi Code and ChatGPT subscription usage to their own cards, 9 backfills request timing), Kimi using 10 to retain first-token and stream timing, Hermes using 8 so all of its usage returns to the executing agent rather than its billing-route cards, Zcode using 8 to backfill completed-response timing, OpenCode using 8 to read V2 request phases, and Antigravity using 12 to read recorded phases and identify documented Orchestrator models. Version changes force retained-history reconciliation.
 
 `usage_event.project_path` records the working directory an event happened in, so usage can be grouped by project as well as by session. Optional columns like it are added with `ALTER TABLE` and stay out of the required-column check: listing one there would classify every existing ledger as incompatible and rebuild it, when the column simply reads NULL until the next scan. The path is deliberately **not** part of the conflict-check payload — it is attribution, not a measured quantity, and comparing it would make the same event collide after a parser upgrade on non-mergeable adapters. Backfill is therefore its own write: a rescan fills the column when it is NULL and never overwrites a value already there, because where usage happened is settled fact.
 
@@ -437,8 +437,9 @@ service, and the local application remains fully useful while offline.
 
 ## Request pricing and bounded Codex scans
 
-Codex stores nullable request input counts only when `last_token_usage` agrees
-with the cumulative delta. This metadata does not change event identity or token
+Codex stores request input counts from each `token_usage_record`. For rollouts
+without records, they are stored only when `last_token_usage` agrees with the
+cumulative delta. This metadata does not change event identity or token
 totals. Supported OpenAI models use published long-context rates above
 272,000 input tokens. Missing request size uses the base rate. Fast pricing is
 not inferred from model names or arbitrary log text. Synced events currently
@@ -449,7 +450,6 @@ in-memory checkpoint, including the cumulative baseline and fork state. A pendin
 source is prioritized on the next refresh. Only a complete captured file prefix
 is committed; append-only growth is handled on a later refresh. Truncation or a
 same-size rewrite restarts parsing. Other adapters retain per-file budgeting.
-Codex parser version 8 enriches existing events once.
 
 Codex and Claude quota caches and notification episodes include the local account
 identity digest. Results arriving after an observed account or settings change
