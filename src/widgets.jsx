@@ -42,6 +42,7 @@ import {
   resizeCompactWindow,
   resizeMacosPanel,
   resizeStripWindow,
+  setSurfaceVisible,
   showStripDetailPopup,
   startWindowDragging,
   toggleMaximizeWindow,
@@ -313,7 +314,15 @@ export function WindowActions({
           <button
             type="button"
             className="window-action window-action--close"
-            onClick={() => runWindowAction(closeWindow)}
+            onClick={() => {
+              if (IS_WINDOWS && isDesktop() && (mode === "compact" || mode === "expanded")) {
+                setSurfaceVisible(mode, false).catch((error) => {
+                  console.warn("Unable to update the desktop window.", error);
+                });
+                return;
+              }
+              runWindowAction(closeWindow);
+            }}
             aria-label={t("隐藏到托盘")}
             title={t("隐藏到托盘")}
           >

@@ -34,31 +34,224 @@ test("startup does not apply compact zoom to a strip or expanded window", async 
   assert.equal(zoomCalls, 0);
 });
 
-test("compact startup leaves the card hidden when its show request has been withdrawn", async () => {
+test("compact startup uses native conditional reveal and stays hidden when suppressed or on IPC failure", async () => {
+  for (const revealResult of [false, Promise.reject(new Error("ipc down"))]) {
+    const context = controller();
+    let showCalls = 0;
+    let reconcileCalls = 0;
+    const revealedSurfaces = [];
+    const appWindow = {
+      setMinSize: async () => {},
+      setResizable: async () => {},
+      setSize: async () => {},
+      show: async () => { showCalls += 1; },
+      setFocus: async () => {},
+    };
+    Object.assign(context, {
+      isDesktop: () => true,
+      isMacPlatform: () => false,
+      isLinuxPlatform: () => false,
+      isWindowsPlatform: () => true,
+      windowApi: async () => ({ getCurrentWindow: () => appWindow }),
+      applyWebviewZoom: async () => {},
+      floatingPlacement: async () => ({}),
+      scaledPhysicalSize: async () => ({ width: 320, height: 320 }),
+      reconcileFloatingSizeAfterShow: async () => { reconcileCalls += 1; },
+      invoke: async (cmd, args) => {
+        if (cmd === "reveal_floating_surface") {
+          revealedSurfaces.push(args.surface);
+          return revealResult;
+        }
+        return undefined;
+      },
+    });
+    await context.applyStartupUiScale("compact");
+    assert.deepEqual(revealedSurfaces, ["compact"]);
+    assert.equal(showCalls, 0);
+    assert.equal(reconcileCalls, 0);
+  }
+});
+
+test("Windows legacy startup migration recovers partial keys and false/false strip profiles without changing Linux", () => {
+  const parseWin = (stored) => ({ ...controller(stored).parseWindowsLegacyStartupSurfacePrefs() });
+  const parseLinux = (stored) => ({ ...controller(stored).parseLinuxStartupSurfacePrefs() });
+
+  // Reported incident: v0.23.15 persisted false/false while legacy viewMode remained strip.
+  const incidentProfile = {
+    "metrik:surfaceCompactVisible": "false",
+    "metrik:surfaceStripVisible": "false",
+    "metrik:viewMode": "strip",
+  };
+  assert.deepEqual(parseWin(incidentProfile), { compact: false, strip: true });
+  // Linux keeps its existing fallback behavior unchanged.
+  assert.deepEqual(parseLinux(incidentProfile), { compact: true, strip: false });
+
+  // Legacy false/false without a strip hint defaults to compact on Windows too.
+  assert.deepEqual(
+    parseWin({
+      "metrik:surfaceCompactVisible": "false",
+      "metrik:surfaceStripVisible": "false",
+    }),
+    { compact: true, strip: false },
+  );
+  // Partial keys fill the missing field from legacy viewMode instead of opening both or losing strip.
+  assert.deepEqual(
+    parseWin({
+      "metrik:surfaceStripVisible": "true",
+      "metrik:viewMode": "strip",
+    }),
+    { compact: false, strip: true },
+  );
+  assert.deepEqual(
+    parseWin({
+      "metrik:surfaceCompactVisible": "false",
+      "metrik:viewMode": "strip",
+    }),
+    { compact: false, strip: true },
+  );
+  // Explicit pairs and invalid strings behave deterministically.
+  assert.deepEqual(
+    parseWin({
+      "metrik:surfaceCompactVisible": "true",
+      "metrik:surfaceStripVisible": "true",
+    }),
+    { compact: true, strip: true },
+  );
+  assert.deepEqual(
+    parseWin({
+      "metrik:surfaceCompactVisible": "corrupt",
+      "metrik:surfaceStripVisible": "true",
+      "metrik:viewMode": "strip",
+    }),
+    { compact: false, strip: true },
+  );
+});
+
+test("Windows strip reveal uses native conditional reveal and stays hidden when suppressed", async () => {
   const context = controller();
-  let requested = true;
   let showCalls = 0;
+  let focusCalls = 0;
+  let reconcileCalls = 0;
+  const revealedSurfaces = [];
   const appWindow = {
+    isMaximized: async () => false,
+    hide: async () => {},
+    setSkipTaskbar: async () => {},
     setMinSize: async () => {},
+    setMaximizable: async () => {},
     setResizable: async () => {},
-    setSize: async () => { requested = false; },
+    setSize: async () => {},
+    setPosition: async () => {},
+    center: async () => {},
+    outerPosition: async () => ({ x: 100, y: 100 }),
     show: async () => { showCalls += 1; },
-    setFocus: async () => {},
+    setFocus: async () => { focusCalls += 1; },
   };
   Object.assign(context, {
+    isDesktop: () => true,
     isMacPlatform: () => false,
     isLinuxPlatform: () => false,
     isWindowsPlatform: () => true,
     windowApi: async () => ({ getCurrentWindow: () => appWindow }),
+    hideStripDetailPopup: async () => {},
+    collapseVerticalStripHover: async () => {},
     applyWebviewZoom: async () => {},
     floatingPlacement: async () => ({}),
-    scaledPhysicalSize: async () => ({ width: 320, height: 320 }),
-    reconcileFloatingSizeAfterShow: async () => {},
-    isSurfaceVisibilityRequested: async () => requested,
-    invoke: async () => {},
+    scaledPhysicalSize: async () => ({ width: 240, height: 28 }),
+    clampIntoWorkArea: async () => true,
+    ensurePositionAfterShow: async () => {},
+    reconcileFloatingSizeAfterShow: async () => { reconcileCalls += 1; },
+    invoke: async (cmd, args) => {
+      if (cmd === "reveal_floating_surface") {
+        revealedSurfaces.push(args.surface);
+        return false;
+      }
+      return undefined;
+    },
   });
-  await context.applyStartupUiScale("compact");
+  await context.applyWindowMode("strip", { width: 240, height: 28 });
+  assert.deepEqual(revealedSurfaces, ["strip"]);
   assert.equal(showCalls, 0);
+  assert.equal(focusCalls, 0);
+  assert.equal(reconcileCalls, 0);
+});
+
+test("installUpdate drains pending frontend toggles, locks flush barrier, and releases update on failure", async () => {
+  const context = controller();
+  const order = [];
+  let releaseToggle;
+  let closeCalls = 0;
+  Object.assign(context, {
+    isDesktop: () => true,
+    isMacPlatform: () => false,
+    isWindowsPlatform: () => true,
+    invoke: async (cmd, args) => {
+      order.push(args?.lockForExit ? `${cmd}:lock` : cmd);
+      if (cmd === "set_surface_visible") {
+        await new Promise((resolve) => {
+          releaseToggle = resolve;
+        });
+      }
+    },
+  });
+  const togglePromise = context.setSurfaceVisible("strip", true);
+  const update = {
+    download: async (onEvent) => {
+      order.push("download");
+      onEvent({ event: "Started", data: { contentLength: 100 } });
+      onEvent({ event: "Progress", data: { chunkLength: 100 } });
+      setTimeout(() => releaseToggle(), 10);
+    },
+    install: async () => {
+      order.push("install");
+      throw new Error("installer failed to launch");
+    },
+    close: async () => {
+      closeCalls += 1;
+    },
+  };
+  await assert.rejects(() => context.installUpdate(update), /installer failed to launch/);
+  await togglePromise;
+  assert.deepEqual(order, [
+    "set_surface_visible",
+    "download",
+    "flush_surface_preferences:lock",
+    "install",
+    "reopen_surface_preference_admission",
+  ]);
+  assert.equal(closeCalls, 1);
+});
+
+test("installUpdate aborts before install and closes update resource when surface preference flush fails", async () => {
+  const context = controller();
+  let installCalls = 0;
+  let closeCalls = 0;
+  let reopenCalls = 0;
+  Object.assign(context, {
+    isDesktop: () => true,
+    isWindowsPlatform: () => true,
+    invoke: async (cmd) => {
+      if (cmd === "flush_surface_preferences") {
+        throw new Error("sqlite busy");
+      }
+      if (cmd === "reopen_surface_preference_admission") {
+        reopenCalls += 1;
+      }
+    },
+  });
+  const update = {
+    download: async () => {},
+    install: async () => {
+      installCalls += 1;
+    },
+    close: async () => {
+      closeCalls += 1;
+    },
+  };
+  await assert.rejects(() => context.installUpdate(update), /sqlite busy/);
+  assert.equal(installCalls, 0);
+  assert.equal(closeCalls, 1);
+  assert.equal(reopenCalls, 0);
 });
 
 test("cached 28px horizontal strip and short compact heights survive startup", () => {

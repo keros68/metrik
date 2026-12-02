@@ -56,11 +56,12 @@ import {
   onPanelNav,
   onScaleFactorChanged,
   onStateSync,
-  onSurfacePreferenceChanged,
   onSurfaceVisibilityChanged,
   onTrayPinnedChange,
   onTrayShowExpanded,
   openExpandedWindow,
+  parseLinuxStartupSurfacePrefs,
+  parseWindowsLegacyStartupSurfacePrefs,
   readStripScale,
   readUiScale,
   reassertCompactSize,
@@ -693,16 +694,9 @@ function initialWindowMode() {
 }
 
 function readStartupSurfacePrefs() {
-  const storedCompact = localStorage.getItem("metrik:surfaceCompactVisible");
-  const storedStrip = localStorage.getItem("metrik:surfaceStripVisible");
-  if (storedCompact !== null || storedStrip !== null) {
-    const compact = storedCompact !== "false";
-    const strip = storedStrip === "true";
-    // 防止上次全部关掉导致冷启动无任何可见窗口
-    return compact || strip ? { compact, strip } : { compact: true, strip: false };
-  }
-  const legacyStrip = localStorage.getItem("metrik:viewMode") === "strip";
-  return { compact: !legacyStrip, strip: legacyStrip };
+  return IS_WINDOWS
+    ? parseWindowsLegacyStartupSurfacePrefs((key) => localStorage.getItem(key))
+    : parseLinuxStartupSurfacePrefs((key) => localStorage.getItem(key));
 }
 
 function saveStartupSurfacePreference(surface, visible) {
@@ -770,14 +764,9 @@ export function App() {
         saveStartupSurfacePreference("strip", vis.strip);
       }
     });
-    // Windows persists explicit choices in the main webview, which reads them at launch.
-    const stopPreference = IS_WINDOWS && viewMode === "compact"
-      ? onSurfacePreferenceChanged(([surface, visible]) => saveStartupSurfacePreference(surface, visible))
-      : null;
     return () => {
       cancelled = true;
       stopVisibility.then((stop) => stop?.());
-      stopPreference?.then((stop) => stop?.());
     };
   }, []);
 
@@ -800,7 +789,11 @@ export function App() {
   const handleSetSurfaceVisible = useCallback((surface, visible, nav = null) => {
     if (IS_MAC || !isDesktop()) return;
     if (IS_LINUX) saveStartupSurfacePreference(surface, Boolean(visible));
-    runWindowAction(() => setSurfaceVisible(surface, visible, nav));
+    // 表面可见性切换由后端 SurfaceCreateLock 串行化，不挂在前端窗口几何队列后，
+    // 避免更新安装时的刷盘屏障被阻塞中的尺寸校正甩开。
+    setSurfaceVisible(surface, visible, nav).catch((error) => {
+      console.warn("Unable to update the desktop window.", error);
+    });
   }, []);
 
   const handleToggleSurface = useCallback((surface) => {
@@ -1167,10 +1160,11 @@ export function App() {
     // 小组件回到上次摆放的位置（含固定位置），坐标已不在任何屏幕上时居中。
     // strip 形态的启动定位在 strip 专属 effect 里做。
     if (viewMode === "compact") {
-      const prefs = isDesktop() ? readStartupSurfacePrefs() : { compact: true, strip: false };
+      const legacyPrefs = isDesktop() ? readStartupSurfacePrefs() : { compact: true, strip: false };
       runWindowAction(async () => {
+        let prefs = legacyPrefs;
         try {
-          if (IS_WINDOWS) await restoreFloatingSurfaces(prefs);
+          if (IS_WINDOWS) prefs = await restoreFloatingSurfaces(legacyPrefs);
         } finally {
           await restoreWindowPosition("compact");
           await applyStartupUiScale("compact", { keepHidden: !prefs.compact });
