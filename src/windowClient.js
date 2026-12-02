@@ -201,14 +201,21 @@ async function applyStartupUiScale(mode, options = {}) {
   const appWindow = api.getCurrentWindow();
   // Windows 与 Linux 首窗都以 hidden 创建（tauri.windows/linux.conf.json）：
   // 位置和首帧尺寸恢复后才首次显示，避免先在屏幕中央按默认尺寸闪现再
-  // 跳走。任何一步失败都不能把应用永久留在托盘，所以显示放在 finally。
-  let revealed = Boolean(options.keepHidden);
+  // 跳走。Windows 在原生侧做原子条件显示，避免检查与 show 之间被隐藏/关闭的竞态。
+  let revealAttempted = Boolean(options.keepHidden);
+  let shown = false;
   const reveal = async () => {
-    if (revealed || (isWindowsPlatform() && !(await isSurfaceVisibilityRequested("compact")))) return;
-    revealed = true;
+    if (revealAttempted) return shown;
+    revealAttempted = true;
+    if (isWindowsPlatform()) {
+      shown = await revealFloatingSurface("compact");
+      return shown;
+    }
     await appWindow.show().catch(() => {});
     await appWindow.setFocus().catch(() => {});
     await invoke("notify_surface_visibility").catch(() => {});
+    shown = true;
+    return shown;
   };
   try {
     await applyWebviewZoom(uiScale);
@@ -238,15 +245,27 @@ async function applyStartupUiScale(mode, options = {}) {
     await appWindow.setSize(physical);
     // Windows 隐藏的 WebView2 视口不可靠：先显示再按实测视口校正，同
     // applyWindowMode 的 compact 路径。Linux 保持校正完再首次映射。
-    if (!isLinuxPlatform()) await reveal();
-    await reconcileFloatingSizeAfterShow(
-      api,
-      appWindow,
-      size.width,
-      height,
-      uiScale,
-      physical,
-    );
+    if (!isLinuxPlatform()) {
+      if (await reveal()) {
+        await reconcileFloatingSizeAfterShow(
+          api,
+          appWindow,
+          size.width,
+          height,
+          uiScale,
+          physical,
+        );
+      }
+    } else {
+      await reconcileFloatingSizeAfterShow(
+        api,
+        appWindow,
+        size.width,
+        height,
+        uiScale,
+        physical,
+      );
+    }
   } catch (error) {
     // 隐藏状态下某些 GTK 合成器会暂时拒绝 resize；位置已经在前一步恢复，
     // 尺寸偏差由内容自愈观察器收敛。
@@ -638,14 +657,95 @@ async function getSurfaceVisibility() {
   }));
 }
 
+const pendingSurfaceToggles = new Set();
+
 async function setSurfaceVisible(surface, visible, nav = null) {
   if (!isDesktop() || isMacPlatform()) return;
-  await invoke("set_surface_visible", { surface, visible: Boolean(visible), nav: nav || null });
+  const task = invoke("set_surface_visible", {
+    surface,
+    visible: Boolean(visible),
+    nav: nav || null,
+  });
+  pendingSurfaceToggles.add(task);
+  try {
+    await task;
+  } finally {
+    pendingSurfaceToggles.delete(task);
+  }
+}
+
+async function drainFrontendSurfaceToggles() {
+  while (pendingSurfaceToggles.size > 0) {
+    await Promise.allSettled(Array.from(pendingSurfaceToggles));
+  }
+}
+
+function parseStoredSurfaceBool(raw) {
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return null;
+}
+
+/// Windows 首次升级迁移旧版 localStorage 启动偏好：
+/// - 合法布尔值直接采纳，缺失或损坏字段由旧 `metrik:viewMode` 补齐，避免半迁移同时打开两窗；
+/// - 精确的旧版 `false/false` 可能是 v0.23.15 误写的瞬态隐藏：若旧 `metrik:viewMode` 为 `"strip"`
+///   则优先恢复胶囊条，否则回退卡片。迁移入 SQLite 后所有四种组合（含纯托盘）均原样保留。
+function parseWindowsLegacyStartupSurfacePrefs(readItem = (key) => localStorage.getItem(key)) {
+  const storedCompact = parseStoredSurfaceBool(readItem("metrik:surfaceCompactVisible"));
+  const storedStrip = parseStoredSurfaceBool(readItem("metrik:surfaceStripVisible"));
+  const legacyViewMode = readItem("metrik:viewMode");
+  const hintStrip = legacyViewMode === "strip";
+  const hintCompact = !hintStrip;
+
+  if (storedCompact === null && storedStrip === null) {
+    return { compact: hintCompact, strip: hintStrip };
+  }
+
+  const compact = storedCompact ?? hintCompact;
+  const strip = storedStrip ?? hintStrip;
+  if (!compact && !strip) {
+    return hintStrip ? { compact: false, strip: true } : { compact: true, strip: false };
+  }
+  return { compact, strip };
+}
+
+/// Linux 启动偏好读取（保持既有 localStorage 行为不变）。
+function parseLinuxStartupSurfacePrefs(readItem = (key) => localStorage.getItem(key)) {
+  const storedCompact = readItem("metrik:surfaceCompactVisible");
+  const storedStrip = readItem("metrik:surfaceStripVisible");
+  if (storedCompact !== null || storedStrip !== null) {
+    const compact = storedCompact !== "false";
+    const strip = storedStrip === "true";
+    // 防止上次全部关掉导致冷启动无任何可见窗口
+    return compact || strip ? { compact, strip } : { compact: true, strip: false };
+  }
+  const legacyStrip = readItem("metrik:viewMode") === "strip";
+  return { compact: !legacyStrip, strip: legacyStrip };
 }
 
 async function restoreFloatingSurfaces({ compact, strip }) {
+  const fallback = { compact: Boolean(compact), strip: Boolean(strip) };
+  if (!isDesktop() || !isWindowsPlatform()) return fallback;
+  const resolved = await invoke("restore_floating_surfaces", fallback).catch(() => null);
+  if (resolved && typeof resolved.compact === "boolean" && typeof resolved.strip === "boolean") {
+    return resolved;
+  }
+  return fallback;
+}
+
+async function revealFloatingSurface(surface) {
+  if (!isDesktop() || !isWindowsPlatform()) return false;
+  return Boolean(await invoke("reveal_floating_surface", { surface }).catch(() => false));
+}
+
+async function flushSurfacePreferences({ lockForExit = false } = {}) {
   if (!isDesktop() || !isWindowsPlatform()) return;
-  await invoke("restore_floating_surfaces", { compact, strip });
+  await invoke("flush_surface_preferences", { lockForExit: Boolean(lockForExit) });
+}
+
+async function reopenSurfacePreferenceAdmission() {
+  if (!isDesktop() || !isWindowsPlatform()) return;
+  await invoke("reopen_surface_preference_admission").catch(() => {});
 }
 
 async function notifySurfaceVisibility() {
@@ -657,12 +757,6 @@ async function onSurfaceVisibilityChanged(handler) {
   if (!isDesktop() || isMacPlatform()) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   return listen("metrik://surface-visibility", (event) => handler(event.payload || {}));
-}
-
-async function onSurfacePreferenceChanged(handler) {
-  if (!isDesktop() || !isWindowsPlatform()) return () => {};
-  const { listen } = await import("@tauri-apps/api/event");
-  return listen("metrik://surface-preference", (event) => handler(event.payload));
 }
 
 async function onPanelNav(handler) {
@@ -992,9 +1086,14 @@ async function applyWindowMode(mode, options = {}) {
     }
     // 钳位/居中后的最终坐标是显示后校验的基准。
     const stripFinal = await appWindow.outerPosition().catch(() => null);
-    if (await isSurfaceVisibilityRequested("strip")) {
-      await appWindow.show().catch(() => {});
-      await invoke("notify_surface_visibility").catch(() => {});
+    const shown = isWindowsPlatform()
+      ? await revealFloatingSurface("strip")
+      : await isSurfaceVisibilityRequested("strip");
+    if (shown) {
+      if (!isWindowsPlatform()) {
+        await appWindow.show().catch(() => {});
+        await invoke("notify_surface_visibility").catch(() => {});
+      }
       await ensurePositionAfterShow(api, appWindow, stripFinal);
       await reconcileFloatingSizeAfterShow(
         api,
@@ -1004,7 +1103,9 @@ async function applyWindowMode(mode, options = {}) {
         stripScale,
         physical,
       );
-      await appWindow.setFocus().catch(() => {});
+      if (!isWindowsPlatform()) {
+        await appWindow.setFocus().catch(() => {});
+      }
     }
     return;
   }
@@ -2073,14 +2174,42 @@ async function checkForUpdate() {
 async function installUpdate(update, onProgress) {
   let downloaded = 0;
   let total = 0;
-  await update.downloadAndInstall((event) => {
+  const onEvent = (event) => {
     if (event.event === "Started") {
       total = event.data.contentLength || 0;
     } else if (event.event === "Progress") {
       downloaded += event.data.chunkLength || 0;
       onProgress?.(total ? Math.min(100, Math.round((downloaded / total) * 100)) : null);
     }
-  });
+  };
+  const releaseUpdate = async () => {
+    if (typeof update?.close === "function") {
+      await update.close().catch(() => {});
+    } else if (typeof update?.downloadedBytes?.close === "function") {
+      await update.downloadedBytes.close().catch(() => {});
+    }
+  };
+  let lockedForExit = false;
+  try {
+    if (typeof update.download === "function" && typeof update.install === "function") {
+      await update.download(onEvent);
+      await drainFrontendSurfaceToggles();
+      await flushSurfacePreferences({ lockForExit: true });
+      lockedForExit = true;
+      await update.install();
+    } else {
+      await drainFrontendSurfaceToggles();
+      await flushSurfacePreferences({ lockForExit: true });
+      lockedForExit = true;
+      await update.downloadAndInstall(onEvent);
+    }
+  } catch (error) {
+    if (lockedForExit) {
+      await reopenSurfacePreferenceAdmission();
+    }
+    await releaseUpdate();
+    throw error;
+  }
   const { relaunch } = await import("@tauri-apps/plugin-process");
   await relaunch();
 }
@@ -2134,6 +2263,7 @@ export {
   collapseStripControlsExpand,
   collapseVerticalStripHover,
   closeWindow,
+  flushSurfacePreferences,
   getAutostart,
   getMacAgentSelection,
   getSurfaceVisibility,
@@ -2152,11 +2282,12 @@ export {
   onScaleFactorChanged,
   onStateSync,
   onStripDetailClosed,
-  onSurfacePreferenceChanged,
   onSurfaceVisibilityChanged,
   onTrayPinnedChange,
   onTrayShowExpanded,
   openExpandedWindow,
+  parseLinuxStartupSurfacePrefs,
+  parseWindowsLegacyStartupSurfacePrefs,
   readStripScale,
   readUiScale,
   reassertCompactSize,
@@ -2166,6 +2297,7 @@ export {
   resizeStripWindow,
   restoreFloatingSurfaces,
   restoreWindowPosition,
+  revealFloatingSurface,
   setAutostart,
   setNativeTheme,
   setSurfaceVisible,

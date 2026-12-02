@@ -209,6 +209,19 @@ change.
   checkmarks and settings checkboxes. Opening the main panel never hides the
   compact card or quota strip, and appearance/scale changes apply live across
   windows. Each floating surface remembers its own position independently.
+- On Windows, the backend SQLite `app_setting` table is the single authoritative
+  store for which floating surfaces (`compact`, `strip`) start visible across
+  restarts and updates. Only explicit user actions (tray menu checkmarks,
+  settings checkboxes, and the compact card's close button) persist that choice,
+  and all four combinations—including tray-only (`compact: false, strip: false`)
+  —are preserved once persisted. External `WM_CLOSE` / `CloseRequested` events
+  (such as installer shutdown, `taskkill`, or `Alt+F4`) hide the window for the
+  current session without overwriting the saved startup preference. On first
+  upgrade from legacy `localStorage` keys, missing fields fill from legacy
+  `viewMode` and an ambiguous legacy `false/false` pair uses legacy `viewMode`
+  as a recovery hint before committing to SQLite. Floating reveal decisions are
+  evaluated natively in Rust at the point of showing so late hides cannot be
+  overridden by an in-flight startup resize.
 - A single left click on the tray icon opens the main panel or brings it to
   the foreground. Right click opens the tray menu. Both a left click and the
   menu's "Main panel" action can open the panel when all surfaces are hidden.

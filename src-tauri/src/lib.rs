@@ -28,6 +28,7 @@ mod statusline;
 mod storage;
 #[cfg(windows)]
 mod strip_detail;
+mod surface_prefs;
 mod sync;
 #[cfg(target_os = "macos")]
 mod widget_snapshot;
@@ -1590,28 +1591,48 @@ fn take_pending_panel_nav(app: tauri::AppHandle) -> Option<String> {
 #[derive(Default)]
 struct SurfaceCreateLock(Mutex<()>);
 
-/// 记录用户期望的悬浮窗口可见态，防止异步初始化或换向期间误把已隐藏窗口重新显示。
-#[cfg(all(desktop, not(target_os = "macos")))]
+/// 串行化 Windows 悬浮偏好的 SQLite 读写，避免并发切换覆盖彼此，并供更新前排空。
+#[cfg(windows)]
+#[derive(Default)]
+struct SurfacePersistLock(Mutex<()>);
+
+/// Windows 悬浮窗口运行态与持久化状态槽（同一把内存锁覆盖 setup 前后，绝不跨窗口或 SQLite I/O 持有）。
+#[cfg(windows)]
+struct WindowsSurfaceState(Arc<Mutex<surface_prefs::SurfaceRuntimeSlot>>);
+
+/// Windows 悬浮切换受理门闸：托盘/设置切换受理时登记，更新前刷盘屏障先等全部已受理切换执行完毕。
+#[cfg(windows)]
+#[derive(Default)]
+struct WindowsSurfaceAdmission(surface_prefs::SurfaceAdmissionGate);
+
+/// 记录 Linux 期望的悬浮窗口可见态，防止异步初始化或换向期间误把已隐藏窗口重新显示。
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct RequestedSurfaceVisibility(Mutex<HashMap<&'static str, bool>>);
 
-#[cfg(all(desktop, not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
 fn set_requested_visibility(app: &tauri::AppHandle, key: &'static str, visible: bool) {
-    #[cfg(windows)]
-    use tauri::Emitter;
-
     if let Some(state) = app.try_state::<RequestedSurfaceVisibility>() {
         if let Ok(mut map) = state.0.lock() {
             map.insert(key, visible);
         }
     }
-    #[cfg(windows)]
-    if matches!(key, "compact" | "strip") {
-        let _ = app.emit_to("main", "metrik://surface-preference", (key, visible));
-    }
 }
 
-#[cfg(all(desktop, not(target_os = "macos")))]
+#[cfg(windows)]
+fn is_surface_requested(app: &tauri::AppHandle, key: &'static str) -> bool {
+    app.try_state::<WindowsSurfaceState>()
+        .and_then(|state| {
+            state
+                .0
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ready().map(|m| m.is_runtime_requested(key)))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
 fn is_surface_requested(app: &tauri::AppHandle, key: &'static str) -> bool {
     app.try_state::<RequestedSurfaceVisibility>()
         .and_then(|state| state.0.lock().ok().and_then(|map| map.get(key).copied()))
@@ -1642,6 +1663,24 @@ fn current_surface_visibility(app: &tauri::AppHandle) -> SurfaceVisibilityPayloa
             })
             .unwrap_or(false)
     };
+    #[cfg(windows)]
+    {
+        // Windows 悬浮形态的勾选与托盘切换以会话意图为准（最小化时仍视为未展示以便一键还原），
+        // 避免 applyWindowMode 调整胶囊尺寸期间的短暂 hide() 反转用户的取消勾选操作。
+        let is_floating_checked = |surface: &'static str, label: &str| {
+            let minimized = app
+                .get_webview_window(label)
+                .and_then(|window| window.is_minimized().ok())
+                .unwrap_or(false);
+            !minimized && is_surface_requested(app, surface)
+        };
+        SurfaceVisibilityPayload {
+            compact: is_floating_checked("compact", "main"),
+            strip: is_floating_checked("strip", "strip"),
+            expanded: is_shown("expanded"),
+        }
+    }
+    #[cfg(not(windows))]
     SurfaceVisibilityPayload {
         compact: is_shown("main"),
         strip: is_shown("strip"),
@@ -1695,37 +1734,281 @@ fn ensure_strip_window(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, S
     Ok(window)
 }
 
+#[cfg(windows)]
+fn recover_storage_baseline_locked(app: &tauri::AppHandle) {
+    let needs_recovery = app
+        .try_state::<WindowsSurfaceState>()
+        .and_then(|state| {
+            state
+                .0
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ready().map(|m| m.needs_storage_recovery()))
+        })
+        .unwrap_or(false);
+    if !needs_recovery {
+        return;
+    }
+    if let Some(app_state) = app.try_state::<AppState>() {
+        let recovered = surface_prefs::read_stored(&app_state.database_path);
+        if let Some(state) = app.try_state::<WindowsSurfaceState>() {
+            if let Ok(mut slot) = state.0.lock() {
+                if let Some(machine) = slot.as_ready_mut() {
+                    machine.reconcile_recovered_read(recovered);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn show_window_if_runtime_requested(
+    app: &tauri::AppHandle,
+    surface_key: &'static str,
+    label: &'static str,
+    unminimize: bool,
+) -> Result<bool, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let allowed =
+            handle
+                .try_state::<WindowsSurfaceState>()
+                .and_then(|state| {
+                    state.0.lock().ok().and_then(|slot| {
+                        slot.as_ready().map(|m| m.is_runtime_requested(surface_key))
+                    })
+                })
+                .unwrap_or(false);
+        if allowed {
+            if let Some(window) = handle.get_webview_window(label) {
+                if unminimize {
+                    let _ = window.unminimize();
+                }
+                let _ = window.show();
+                let _ = window.set_focus();
+                let _ = tx.send(true);
+                return;
+            }
+        }
+        let _ = tx.send(false);
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(rx.recv().unwrap_or(false))
+}
+
+#[cfg(windows)]
+fn resolve_pending_duplicate_launch_locked(app: &tauri::AppHandle) {
+    let should_open = app
+        .try_state::<WindowsSurfaceState>()
+        .and_then(|state| {
+            state.0.lock().ok().and_then(|mut slot| {
+                slot.as_ready_mut()
+                    .map(|m| m.take_pending_activate_if_no_floating_requested())
+            })
+        })
+        .unwrap_or(false);
+    if should_open {
+        for label in ["main", "strip", "expanded"] {
+            if let Some(window) = app.get_webview_window(label) {
+                if window.is_visible().unwrap_or(false) {
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                    return;
+                }
+            }
+        }
+        let _ = set_surface_visible_inner_locked(app, "expanded", true, None);
+    }
+}
+
 #[tauri::command]
 async fn restore_floating_surfaces(
     app: tauri::AppHandle,
     compact: bool,
     strip: bool,
-) -> Result<(), String> {
+) -> Result<surface_prefs::FloatingSurfacePrefs, String> {
     #[cfg(windows)]
     {
+        let Some(admission_guard) = app.state::<WindowsSurfaceAdmission>().0.try_enter() else {
+            return Err("application is shutting down for update or exit".to_string());
+        };
         tauri::async_runtime::spawn_blocking(move || {
+            let _admission_guard = admission_guard;
             let create_lock = app.state::<SurfaceCreateLock>();
-            let _guard = create_lock.0.lock().map_err(|error| error.to_string())?;
-            let show_strip = {
-                let state = app.state::<RequestedSurfaceVisibility>();
-                let mut requested = state.0.lock().map_err(|error| error.to_string())?;
-                // A tray action can arrive before the main webview finishes loading.
-                requested.entry("compact").or_insert(compact);
-                *requested.entry("strip").or_insert(strip)
+            let _create_guard = create_lock.0.lock().map_err(|error| error.to_string())?;
+            let mut effective = {
+                let persist_lock = app.state::<SurfacePersistLock>();
+                let _persist_guard = persist_lock.0.lock().map_err(|error| error.to_string())?;
+                recover_storage_baseline_locked(&app);
+                let plan = {
+                    let state = app.state::<WindowsSurfaceState>();
+                    let mut slot = state.0.lock().map_err(|error| error.to_string())?;
+                    let machine = slot
+                        .as_ready_mut()
+                        .ok_or_else(|| "surface state is not initialized".to_string())?;
+                    machine.plan_startup(surface_prefs::FloatingSurfacePrefs { compact, strip })
+                };
+                if let Some(to_commit) = plan.commit {
+                    let database_path = app.state::<AppState>().database_path.clone();
+                    match surface_prefs::write_stored(&database_path, to_commit) {
+                        Ok(()) => {
+                            if let Ok(mut slot) = app.state::<WindowsSurfaceState>().0.lock() {
+                                if let Some(machine) = slot.as_ready_mut() {
+                                    machine.mark_committed(to_commit);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "Metrik could not persist floating surface preferences ({error:#})"
+                            );
+                        }
+                    }
+                }
+                plan.effective
             };
-            if show_strip {
-                ensure_strip_window(&app)?;
+            if effective.strip {
+                if let Err(error) = ensure_strip_window(&app) {
+                    eprintln!("Metrik could not create the quota strip window ({error})");
+                    if let Ok(mut slot) = app.state::<WindowsSurfaceState>().0.lock() {
+                        if let Some(machine) = slot.as_ready_mut() {
+                            machine.record_surface_startup_failed("strip");
+                        }
+                    }
+                    effective.strip = false;
+                }
             }
-            Ok(())
+            sync_surface_visibility(&app);
+            resolve_pending_duplicate_launch_locked(&app);
+            Ok(effective)
         })
         .await
         .map_err(|error| error.to_string())?
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, compact, strip);
+        let _ = app;
+        Ok(surface_prefs::FloatingSurfacePrefs { compact, strip })
+    }
+}
+
+/// Windows 悬浮窗口原生条件显示：与显式切换（`SurfaceCreateLock`）串行，
+/// 并在主线程上原子检查运行态请求后再 `show()`，杜绝检查后被隐藏/关闭再误显示的竞态。
+#[tauri::command]
+async fn reveal_floating_surface(app: tauri::AppHandle, surface: String) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        let (surface_key, label): (&'static str, &'static str) = match surface.as_str() {
+            "compact" => ("compact", "main"),
+            "strip" => ("strip", "strip"),
+            _ => return Ok(false),
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            let create_lock = app.state::<SurfaceCreateLock>();
+            let _guard = create_lock.0.lock().map_err(|error| error.to_string())?;
+            let shown = show_window_if_runtime_requested(&app, surface_key, label, false)?;
+            if shown {
+                if let Ok(mut slot) = app.state::<WindowsSurfaceState>().0.lock() {
+                    if let Some(machine) = slot.as_ready_mut() {
+                        machine.on_surface_revealed();
+                    }
+                }
+                sync_surface_visibility(&app);
+            } else {
+                sync_surface_visibility(&app);
+                resolve_pending_duplicate_launch_locked(&app);
+            }
+            Ok(shown)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, surface);
+        Ok(false)
+    }
+}
+
+#[cfg(windows)]
+fn flush_windows_surface_preferences_blocking(
+    app: &tauri::AppHandle,
+    lock_for_exit: bool,
+) -> Result<(), String> {
+    let gate = app.state::<WindowsSurfaceAdmission>().0.clone();
+    gate.close_and_wait_until_drained();
+    let result = (|| -> Result<(), String> {
+        let create_lock = app.state::<SurfaceCreateLock>();
+        let _create_guard = create_lock.0.lock().map_err(|error| error.to_string())?;
+        let persist_lock = app.state::<SurfacePersistLock>();
+        let _persist_guard = persist_lock.0.lock().map_err(|error| error.to_string())?;
+        recover_storage_baseline_locked(app);
+        let decision = {
+            let state = app.state::<WindowsSurfaceState>();
+            let slot = state.0.lock().map_err(|error| error.to_string())?;
+            slot.as_ready()
+                .map(|machine| machine.flush_decision())
+                .unwrap_or(surface_prefs::FlushDecision::UnresolvedOverrides)
+        };
+        match decision {
+            surface_prefs::FlushDecision::Clean => Ok(()),
+            surface_prefs::FlushDecision::Commit(prefs) => {
+                let database_path = app.state::<AppState>().database_path.clone();
+                surface_prefs::write_stored(&database_path, prefs).map_err(|error| {
+                    format!("failed to persist floating surface preferences: {error:#}")
+                })?;
+                if let Ok(mut slot) = app.state::<WindowsSurfaceState>().0.lock() {
+                    if let Some(machine) = slot.as_ready_mut() {
+                        machine.mark_committed(prefs);
+                    }
+                }
+                Ok(())
+            }
+            surface_prefs::FlushDecision::UnresolvedOverrides => Err(
+                "floating surface preferences have unresolved overrides pending baseline recovery"
+                    .to_string(),
+            ),
+        }
+    })();
+    if result.is_err() || !lock_for_exit {
+        gate.reopen();
+    }
+    result
+}
+
+/// 更新器移交安装进程前的持久化屏障：关闭切换受理门闸并排空所有已受理切换，
+/// 再重读基线并重试尚未落盘的脏偏好；`lock_for_exit` 为 true 时保持关闭直至退出。
+#[tauri::command]
+async fn flush_surface_preferences(
+    app: tauri::AppHandle,
+    lock_for_exit: Option<bool>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let keep_closed = lock_for_exit.unwrap_or(false);
+        tauri::async_runtime::spawn_blocking(move || {
+            flush_windows_surface_preferences_blocking(&app, keep_closed)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, lock_for_exit);
         Ok(())
     }
+}
+
+/// 若更新器在 `flush_surface_preferences(lock_for_exit=true)` 后安装失败，重新打开切换受理门闸。
+#[tauri::command]
+fn reopen_surface_preference_admission(app: tauri::AppHandle) {
+    #[cfg(windows)]
+    if let Some(gate) = app.try_state::<WindowsSurfaceAdmission>() {
+        gate.0.reopen();
+    }
+    #[cfg(not(windows))]
+    let _ = app;
 }
 
 #[cfg(all(desktop, not(target_os = "macos")))]
@@ -1772,8 +2055,39 @@ fn ensure_expanded_window(
     Ok((window, true))
 }
 
+#[cfg(windows)]
+fn record_and_persist_explicit_surface(app: &tauri::AppHandle, key: &'static str, visible: bool) {
+    let persist_lock = app.try_state::<SurfacePersistLock>();
+    let _persist_guard = persist_lock.as_ref().and_then(|lock| lock.0.lock().ok());
+    recover_storage_baseline_locked(app);
+    let commit = app.try_state::<WindowsSurfaceState>().and_then(|state| {
+        state.0.lock().ok().and_then(|mut slot| {
+            slot.as_ready_mut()
+                .and_then(|machine| machine.record_explicit_toggle(key, visible))
+        })
+    });
+    if let Some(next_prefs) = commit {
+        if let Some(app_state) = app.try_state::<AppState>() {
+            match surface_prefs::write_stored(&app_state.database_path, next_prefs) {
+                Ok(()) => {
+                    if let Some(state) = app.try_state::<WindowsSurfaceState>() {
+                        if let Ok(mut slot) = state.0.lock() {
+                            if let Some(machine) = slot.as_ready_mut() {
+                                machine.mark_committed(next_prefs);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Metrik could not persist floating surface preferences ({error:#})");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(desktop, not(target_os = "macos")))]
-fn set_surface_visible_inner(
+fn set_surface_visible_inner_locked(
     app: &tauri::AppHandle,
     surface: &str,
     visible: bool,
@@ -1781,31 +2095,77 @@ fn set_surface_visible_inner(
 ) -> Result<(), String> {
     use tauri::Emitter;
 
-    let create_lock = app.try_state::<SurfaceCreateLock>();
-    let _guard = create_lock.as_ref().and_then(|lock| lock.0.lock().ok());
-
     match surface {
         "compact" => {
+            #[cfg(windows)]
+            record_and_persist_explicit_surface(app, "compact", visible);
+            #[cfg(target_os = "linux")]
             set_requested_visibility(app, "compact", visible);
-            if let Some(window) = app.get_webview_window("main") {
-                if visible {
+            if visible {
+                #[cfg(windows)]
+                {
+                    if show_window_if_runtime_requested(app, "compact", "main", true)? {
+                        if let Some(state) = app.try_state::<WindowsSurfaceState>() {
+                            if let Ok(mut slot) = state.0.lock() {
+                                if let Some(machine) = slot.as_ready_mut() {
+                                    machine.on_surface_revealed();
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                if let Some(window) = app.get_webview_window("main") {
                     let _ = window.unminimize();
                     let _ = window.show();
                     let _ = window.set_focus();
-                } else {
-                    let _ = window.hide();
                 }
+            } else if let Some(window) = app.get_webview_window("main") {
+                let _ = window.hide();
             }
         }
         "strip" => {
+            #[cfg(windows)]
+            record_and_persist_explicit_surface(app, "strip", visible);
+            #[cfg(target_os = "linux")]
             set_requested_visibility(app, "strip", visible);
             if visible {
                 let existed = app.get_webview_window("strip").is_some();
-                let window = ensure_strip_window(app)?;
+                let window = match ensure_strip_window(app) {
+                    Ok(window) => window,
+                    Err(error) => {
+                        #[cfg(windows)]
+                        if let Some(state) = app.try_state::<WindowsSurfaceState>() {
+                            if let Ok(mut slot) = state.0.lock() {
+                                if let Some(machine) = slot.as_ready_mut() {
+                                    machine.record_surface_startup_failed("strip");
+                                }
+                            }
+                        }
+                        sync_surface_visibility(app);
+                        return Err(error);
+                    }
+                };
                 if existed {
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
+                    #[cfg(windows)]
+                    {
+                        let _ = window;
+                        if show_window_if_runtime_requested(app, "strip", "strip", true)? {
+                            if let Some(state) = app.try_state::<WindowsSurfaceState>() {
+                                if let Ok(mut slot) = state.0.lock() {
+                                    if let Some(machine) = slot.as_ready_mut() {
+                                        machine.on_surface_revealed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
                 }
             } else {
                 #[cfg(windows)]
@@ -1816,6 +2176,9 @@ fn set_surface_visible_inner(
             }
         }
         "expanded" | "panel" => {
+            #[cfg(windows)]
+            record_and_persist_explicit_surface(app, "expanded", visible);
+            #[cfg(target_os = "linux")]
             set_requested_visibility(app, "expanded", visible);
             if visible {
                 if let Some(nav) = nav.filter(|value| !value.is_empty()) {
@@ -1823,9 +2186,16 @@ fn set_surface_visible_inner(
                 }
                 let (window, created) = ensure_expanded_window(app, nav)?;
                 let _ = window.set_skip_taskbar(false);
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
+                #[cfg(windows)]
+                {
+                    let _ = show_window_if_runtime_requested(app, "expanded", "expanded", true)?;
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
                 if !created {
                     if let Some(nav) = nav.filter(|value| !value.is_empty()) {
                         let _ = app.emit_to("expanded", PANEL_NAV_EVENT, nav);
@@ -1841,6 +2211,32 @@ fn set_surface_visible_inner(
     Ok(())
 }
 
+#[cfg(all(desktop, not(target_os = "macos")))]
+fn set_surface_visible_inner(
+    app: &tauri::AppHandle,
+    surface: &str,
+    visible: bool,
+    nav: Option<&str>,
+) -> Result<(), String> {
+    let create_lock = app.try_state::<SurfaceCreateLock>();
+    let _guard = create_lock.as_ref().and_then(|lock| lock.0.lock().ok());
+    set_surface_visible_inner_locked(app, surface, visible, nav)
+}
+
+#[cfg(all(desktop, not(target_os = "macos")))]
+fn toggle_surface_from_tray(app: &tauri::AppHandle, surface: &str) -> Result<(), String> {
+    let create_lock = app.try_state::<SurfaceCreateLock>();
+    let _guard = create_lock.as_ref().and_then(|lock| lock.0.lock().ok());
+    let current = current_surface_visibility(app);
+    let next = match surface {
+        "compact" => !current.compact,
+        "strip" => !current.strip,
+        "expanded" => !current.expanded,
+        _ => return Err(format!("unknown surface: {surface}")),
+    };
+    set_surface_visible_inner_locked(app, surface, next, None)
+}
+
 #[tauri::command]
 async fn set_surface_visible(
     app: tauri::AppHandle,
@@ -1850,7 +2246,13 @@ async fn set_surface_visible(
 ) -> Result<(), String> {
     #[cfg(all(desktop, not(target_os = "macos")))]
     {
+        #[cfg(windows)]
+        let Some(admission_guard) = app.state::<WindowsSurfaceAdmission>().0.try_enter() else {
+            return Err("application is shutting down for update or exit".to_string());
+        };
         tauri::async_runtime::spawn_blocking(move || {
+            #[cfg(windows)]
+            let _admission_guard = admission_guard;
             set_surface_visible_inner(&app, &surface, visible, nav.as_deref())
         })
         .await
@@ -2197,7 +2599,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         "surface-compact",
         i18n::tr_in!(lang, "桌面卡片", "Desktop card"),
         true,
-        true,
+        cfg!(target_os = "linux"),
         None::<&str>,
     )?;
     let surface_strip = CheckMenuItem::with_id(
@@ -2273,23 +2675,38 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "surface-compact" => {
                 let handle = app.clone();
+                #[cfg(windows)]
+                let Some(admission_guard) = app
+                    .try_state::<WindowsSurfaceAdmission>()
+                    .and_then(|gate| gate.0.try_enter())
+                else {
+                    return;
+                };
                 tauri::async_runtime::spawn_blocking(move || {
-                    let next = !current_surface_visibility(&handle).compact;
-                    let _ = set_surface_visible_inner(&handle, "compact", next, None);
+                    #[cfg(windows)]
+                    let _admission_guard = admission_guard;
+                    let _ = toggle_surface_from_tray(&handle, "compact");
                 });
             }
             "surface-strip" => {
                 let handle = app.clone();
+                #[cfg(windows)]
+                let Some(admission_guard) = app
+                    .try_state::<WindowsSurfaceAdmission>()
+                    .and_then(|gate| gate.0.try_enter())
+                else {
+                    return;
+                };
                 tauri::async_runtime::spawn_blocking(move || {
-                    let next = !current_surface_visibility(&handle).strip;
-                    let _ = set_surface_visible_inner(&handle, "strip", next, None);
+                    #[cfg(windows)]
+                    let _admission_guard = admission_guard;
+                    let _ = toggle_surface_from_tray(&handle, "strip");
                 });
             }
             "surface-expanded" => {
                 let handle = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    let next = !current_surface_visibility(&handle).expanded;
-                    let _ = set_surface_visible_inner(&handle, "expanded", next, None);
+                    let _ = toggle_surface_from_tray(&handle, "expanded");
                 });
             }
             #[cfg(target_os = "linux")]
@@ -2299,7 +2716,24 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                 state.refresh_text(i18n::current());
                 let _ = app.emit(TRAY_SET_PINNED, next);
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                #[cfg(windows)]
+                {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(error) =
+                            flush_windows_surface_preferences_blocking(&handle, true)
+                        {
+                            eprintln!(
+                                "Metrik could not persist floating surface preferences before quit ({error})"
+                            );
+                        }
+                        handle.exit(0);
+                    });
+                }
+                #[cfg(not(windows))]
+                app.exit(0);
+            }
             _ => {}
         });
     #[cfg(windows)]
@@ -2335,40 +2769,55 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_nspanel::init());
 
-    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        // macOS 上小插件是菜单栏面板：第二个实例把面板弹回图标下方，而不是显示一个游离窗口。
-        #[cfg(target_os = "macos")]
-        macos::show_panel(app);
+    #[cfg(windows)]
+    let windows_surface_slot = Arc::new(Mutex::new(
+        surface_prefs::SurfaceRuntimeSlot::new_pre_setup(),
+    ));
+    #[cfg(windows)]
+    let windows_surface_slot_for_si = windows_surface_slot.clone();
 
-        #[cfg(windows)]
-        {
-            let handle = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                for label in ["main", "strip", "expanded"] {
-                    if let Some(window) = handle.get_webview_window(label) {
-                        if window.is_visible().unwrap_or(false) {
-                            let _ = window.unminimize();
-                            let _ = window.set_focus();
-                            return;
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(
+        move |app, _args, _cwd| {
+            // macOS 上小插件是菜单栏面板：第二个实例把面板弹回图标下方，而不是显示一个游离窗口。
+            #[cfg(target_os = "macos")]
+            macos::show_panel(app);
+
+            #[cfg(windows)]
+            {
+                let handle = app.clone();
+                let slot_arc = windows_surface_slot_for_si.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let create_lock = handle.try_state::<SurfaceCreateLock>();
+                    let _guard = create_lock.as_ref().and_then(|lock| lock.0.lock().ok());
+                    for label in ["main", "strip", "expanded"] {
+                        if let Some(window) = handle.get_webview_window(label) {
+                            if window.is_visible().unwrap_or(false) {
+                                let _ = window.unminimize();
+                                let _ = window.set_focus();
+                                return;
+                            }
                         }
                     }
-                }
-                if !is_surface_requested(&handle, "compact")
-                    && !is_surface_requested(&handle, "strip")
-                {
-                    let _ = set_surface_visible_inner(&handle, "expanded", true, None);
-                }
-            });
-        }
+                    let open_expanded = slot_arc
+                        .lock()
+                        .ok()
+                        .map(|mut slot| slot.on_duplicate_launch_no_visible_window())
+                        .unwrap_or(false);
+                    if open_expanded {
+                        let _ = set_surface_visible_inner_locked(&handle, "expanded", true, None);
+                    }
+                });
+            }
 
-        #[cfg(target_os = "linux")]
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-    }));
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        },
+    ));
 
     // 开机启动由用户在设置页 opt-in；这里只注册能力，不默认启用。
     #[cfg(desktop)]
@@ -2389,7 +2838,7 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_opener::init());
 
     builder
-        .setup(|app| {
+        .setup(move |app| {
             let database_path = match (
                 app.path().app_data_dir(),
                 app.path().app_local_data_dir(),
@@ -2428,8 +2877,9 @@ pub fn run() {
             {
                 app.manage(SurfaceTrayMenu::default());
                 app.manage(SurfaceCreateLock::default());
-                app.manage(RequestedSurfaceVisibility::default());
             }
+            #[cfg(target_os = "linux")]
+            app.manage(RequestedSurfaceVisibility::default());
 
             // macOS 是一个菜单栏应用：面板 + 独立完整视图窗口 + template 图标，
             // 与 Windows 的"单窗口变形 + 自绘按钮"完全分开。
@@ -2518,6 +2968,17 @@ pub fn run() {
                 ),
             }
 
+            #[cfg(windows)]
+            {
+                let stored_surfaces = surface_prefs::read_stored(&database_path);
+                if let Ok(mut slot) = windows_surface_slot.lock() {
+                    slot.install_ready(surface_prefs::SurfaceStateMachine::new(stored_surfaces));
+                }
+                app.manage(SurfacePersistLock::default());
+                app.manage(WindowsSurfaceAdmission::default());
+                app.manage(WindowsSurfaceState(windows_surface_slot));
+            }
+
             let response_speed = Arc::new(response_speed::Collector::new(database_path.clone()));
             if response_speed.restore().is_err() {
                 eprintln!("Metrik could not start its optional response-speed collector");
@@ -2560,6 +3021,17 @@ pub fn run() {
                                 "expanded" => "expanded",
                                 _ => "compact",
                             };
+                            #[cfg(windows)]
+                            if let Some(state) =
+                                window.app_handle().try_state::<WindowsSurfaceState>()
+                            {
+                                if let Ok(mut slot) = state.0.lock() {
+                                    if let Some(machine) = slot.as_ready_mut() {
+                                        machine.record_runtime_close(surface_key);
+                                    }
+                                }
+                            }
+                            #[cfg(target_os = "linux")]
                             set_requested_visibility(window.app_handle(), surface_key, false);
                             sync_surface_visibility(window.app_handle());
                         }
@@ -2622,6 +3094,9 @@ pub fn run() {
             take_pending_panel_nav,
             set_surface_visible,
             restore_floating_surfaces,
+            reveal_floating_surface,
+            flush_surface_preferences,
+            reopen_surface_preference_admission,
             is_surface_visibility_requested,
             get_surface_visibility,
             notify_surface_visibility,
