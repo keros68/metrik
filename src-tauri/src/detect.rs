@@ -139,12 +139,12 @@ pub fn table() -> Vec<AgentProbe> {
 }
 
 /// 本机检测到的 Agent id。返回顺序即表的顺序。
-pub fn installed_agents() -> Vec<&'static str> {
+pub fn installed_agents(selection: &crate::domain::CollectionSelection) -> Vec<&'static str> {
     table()
         .into_iter()
         .filter(|entry| match &entry.probe {
             Probe::Paths(paths) => paths.iter().any(|path| path.exists()),
-            Probe::Credential(check) => check(),
+            Probe::Credential(check) => selection.contains(entry.id) && check(),
         })
         .map(|entry| entry.id)
         .collect()

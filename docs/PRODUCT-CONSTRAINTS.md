@@ -41,6 +41,15 @@ change.
   visible rescan that rebuilds only Metrik's derived index and never changes
   Agent logs; if the same adapter mismatch remains, the UI says that an app
   update may still be required instead of claiming the rescan repaired it.
+- Background collection follows the union of Agent selections in the widget,
+  menu bar and manually configured quota strip. An automatic strip displays
+  available quotas from the selected Agents. With every selection for an
+  Agent cleared, its local log scan and quota refresh pause. Indexed history
+  remains within the normal retention window. Usage read from an enabled
+  harness stays attributed to its billing identity.
+- A DeepSeek API key verified and saved in Settings specifies the account used
+  for balance queries. The key is stored separately in local app data and stays
+  out of the ledger and sync. Clearing it resumes automatic credential discovery.
 - Metrik is local-first. Optional multi-device sync must not upload prompts,
   conversation text, credentials, or raw tool output.
 - The `--quota-json` CLI is a read-only observer of the ledger: it reports the

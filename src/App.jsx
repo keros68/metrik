@@ -891,6 +891,19 @@ export function App() {
     }
     return ["codex", "claude"];
   });
+  // 用户自选模式：内容与顺序都由用户在设置里定；null = 自动。
+  const [stripAgentsSetting, setStripAgentsSetting] = useState(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem("metrik:stripAgents") || "null");
+      if (Array.isArray(stored)) {
+        const valid = normalizeVisibleAgentList(stored);
+        if (valid.length) return valid;
+      }
+    } catch {
+      // 本地设置损坏时回到自动模式。
+    }
+    return null;
+  });
   // 玻璃浓度用户可调（ModernFlyouts 的做法）；仅影响玻璃模式的 CSS tint。
   const [glassAlpha, setGlassAlpha] = useState(() => {
     const stored = Number(localStorage.getItem("metrik:glassAlpha"));
@@ -1021,11 +1034,11 @@ export function App() {
   const activeLoadPeriod = useRef(null);
   const queuedLoadPeriod = useRef(null);
   const currentPeriod = useRef(period);
-  const widgetAgentsRef = useRef(widgetAgents);
+  const agentSelectionRef = useRef(null);
   const rebuildInFlight = useRef(false);
   const lastQuotaCheckAt = useRef(0);
   currentPeriod.current = period;
-  widgetAgentsRef.current = widgetAgents;
+  agentSelectionRef.current = { widgetAgents, stripAgents: stripAgentsSetting };
 
   const loadSnapshot = useCallback(async (nextPeriod, options) => {
     if (loadInFlight.current) {
@@ -1053,11 +1066,11 @@ export function App() {
           setLoading(true);
         }
         const next = quotaOnlyLoad
-          ? await getQuotaSnapshot(periodToLoad)
+          ? await getQuotaSnapshot(periodToLoad, agentSelectionRef.current)
           : await getUsageSnapshot(periodToLoad, {
               force: forceLoad,
               // 每轮都读 ref：排队请求必须拿到最新勾选，不能沿用创建回调时的闭包。
-              widgetAgents: widgetAgentsRef.current,
+              ...agentSelectionRef.current,
             });
         forceLoad = false;
         quotaOnly = false;
@@ -1082,7 +1095,7 @@ export function App() {
   useEffect(() => {
     // 周期或 Agent 选择变化都重发快照；选择变化即便撞上在途请求也不能被合并。
     loadSnapshot(period, { ensureLatestWidgetAgents: true });
-  }, [period, widgetAgents, loadSnapshot]);
+  }, [period, widgetAgents, stripAgentsSetting, loadSnapshot]);
 
   // 快照里的来源说明、窗口标签、趋势刻度是后端按当时语言写的；切换语言后
   // 重取一次，屏幕上已有的后端文字随之换成新语言。
@@ -1413,19 +1426,6 @@ export function App() {
   );
   const autoStripAgentsRef = useRef(autoStripAgents);
   autoStripAgentsRef.current = autoStripAgents;
-  // 用户自选模式：内容与顺序都由用户在设置里定；null = 自动。
-  const [stripAgentsSetting, setStripAgentsSetting] = useState(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem("metrik:stripAgents") || "null");
-      if (Array.isArray(stored)) {
-        const valid = normalizeVisibleAgentList(stored);
-        if (valid.length) return valid;
-      }
-    } catch {
-      // 本地设置损坏时回到自动模式。
-    }
-    return null;
-  });
   const stripAgents = stripAgentsSetting ?? autoStripAgents;
 
   // 胶囊条的独立缩放系数（与小组件互不影响）：实时生效。
@@ -1865,7 +1865,7 @@ export function App() {
     });
 
     try {
-      const next = await rebuildLocalLedger(rebuildPeriod);
+      const next = await rebuildLocalLedger(rebuildPeriod, agentSelectionRef.current);
       if (currentPeriod.current === rebuildPeriod) {
         setSnapshot(next);
       } else {

@@ -18,7 +18,7 @@ use crate::app_server;
 use crate::claude_hook::ClaudeHook;
 use crate::claude_oauth::{self, ClaudeOauth};
 use crate::coding_quota;
-use crate::domain::QuotaSample;
+use crate::domain::{CollectionSelection, QuotaSample};
 use crate::storage;
 use anyhow::{Context, Result};
 use rusqlite::Connection;
@@ -142,6 +142,13 @@ pub type QuotaCache = Mutex<HashMap<&'static str, (Instant, String, Vec<QuotaSam
 
 // Only a digest is stored locally; raw account identifiers stay in their source.
 fn account_scope(adapter: &str) -> String {
+    if adapter == "deepseek" {
+        return match coding_quota::read_deepseek_key() {
+            Ok(Some(key)) => crate::domain::stable_hash(&key),
+            Ok(None) => "automatic".into(),
+            Err(_) => "unreadable".into(),
+        };
+    }
     let home = dirs::home_dir().unwrap_or_default();
     let (path, pointers) = match adapter {
         "codex" => (
@@ -192,10 +199,13 @@ fn accept_scope(connection: &Connection, adapter: &str, scope: &str) -> Result<i
     let previous = storage::get_app_setting(connection, &key)?;
     if previous.as_deref() != Some(scope) {
         let tx = connection.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM quota_snapshot WHERE adapter_id = ?1",
-            [adapter],
-        )?;
+        // Existing DeepSeek balances were already fetched in automatic mode.
+        if !(adapter == "deepseek" && scope == "automatic" && previous.is_none()) {
+            tx.execute(
+                "DELETE FROM quota_snapshot WHERE adapter_id = ?1",
+                [adapter],
+            )?;
+        }
         storage::set_app_setting(&tx, &key, scope)?;
         let since = if previous.is_some() {
             chrono::Utc::now().timestamp_millis()
@@ -329,15 +339,26 @@ impl QuotaProvider for CursorQuota {
 /// 取数并落库。engine 只调这一个。
 /// 先在单连接上读取一次设置与账号作用域，再并行发起到期的外部取数（锁不跨网络 I/O），
 /// 最后回到单连接校验作用域未变并批量落库。
-pub fn refresh_all(connection: &Connection, cache: &QuotaCache, force: bool) -> Result<()> {
+pub fn refresh_all(
+    connection: &Connection,
+    cache: &QuotaCache,
+    force: bool,
+    selection: &CollectionSelection,
+) -> Result<()> {
     let providers = registry();
     let env = ProviderEnv::load(connection)?;
     let mut prepared = Vec::with_capacity(providers.len());
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|id, _| selection.refreshes_quota(id));
+    }
 
     for provider in &providers {
         let provider = provider.as_ref();
+        if !selection.refreshes_quota(provider.adapter_id()) {
+            continue;
+        }
         let scope = account_scope(provider.adapter_id());
-        let since = if matches!(provider.adapter_id(), "codex" | "claude") {
+        let since = if matches!(provider.adapter_id(), "codex" | "claude" | "deepseek") {
             accept_scope(connection, provider.adapter_id(), &scope)?
         } else {
             0
@@ -408,17 +429,48 @@ pub fn refresh_all(connection: &Connection, cache: &QuotaCache, force: bool) -> 
         if samples.is_empty() {
             continue;
         }
-        let tx = connection.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM quota_snapshot WHERE adapter_id = ?1",
-            [provider.adapter_id()],
-        )?;
-        for sample in &samples {
-            storage::upsert_quota(&tx, sample)?;
-        }
-        tx.commit()?;
+        replace_samples(connection, provider.adapter_id(), &samples)?;
     }
     prune_unmanaged_quota_rows(connection)?;
+    Ok(())
+}
+
+fn replace_samples(connection: &Connection, adapter: &str, samples: &[QuotaSample]) -> Result<()> {
+    let tx = connection.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM quota_snapshot WHERE adapter_id = ?1",
+        [adapter],
+    )?;
+    for sample in samples {
+        storage::upsert_quota(&tx, sample)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn apply_deepseek_configuration(
+    connection: &Connection,
+    cache: &QuotaCache,
+    verified: Option<Vec<QuotaSample>>,
+) -> Result<()> {
+    let scope = account_scope("deepseek");
+    let since = accept_scope(connection, "deepseek", &scope)?;
+    let Some(mut samples) = verified else {
+        if let Ok(mut guard) = cache.lock() {
+            guard.remove("deepseek");
+        }
+        return Ok(());
+    };
+    for sample in &mut samples {
+        sample.collected_at_ms = sample.collected_at_ms.max(since);
+    }
+    replace_samples(connection, "deepseek", &samples)?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            "deepseek",
+            (Instant::now(), format!("{scope}:true"), samples),
+        );
+    }
     Ok(())
 }
 
@@ -617,6 +669,30 @@ mod tests {
                 .unwrap(),
             "claude"
         );
+    }
+
+    #[test]
+    fn deepseek_scope_preserves_unmodified_automatic_balances_and_clears_on_account_changes() {
+        let db = memory_ledger();
+        let store_balance = || {
+            db.execute("INSERT INTO quota_snapshot VALUES ('deepseek','balance_cny',18,NULL,1,'official_live','test')", []).unwrap();
+        };
+        let balance_count = || {
+            db.query_row(
+                "SELECT COUNT(*) FROM quota_snapshot WHERE adapter_id='deepseek'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        store_balance();
+        accept_scope(&db, "deepseek", "automatic").unwrap();
+        assert_eq!(balance_count(), 1);
+        accept_scope(&db, "deepseek", "explicit-key-digest").unwrap();
+        assert_eq!(balance_count(), 0);
+        store_balance();
+        accept_scope(&db, "deepseek", "automatic").unwrap();
+        assert_eq!(balance_count(), 0);
     }
 
     #[test]

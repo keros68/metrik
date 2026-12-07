@@ -10,10 +10,10 @@ use crate::claude_oauth;
 use crate::detect;
 use crate::domain::ProjectReportRow;
 use crate::domain::{
-    stable_hash, AgentCost, AgentQuotaView, AgentReportRow, AgentSummary, CostSummary, DayUsage,
-    IndexingView, ModelRequestTiming, ModelSummary, ProjectSummary, QuotaView, SeriesPoint,
-    SessionSummary, SourceView, SyncView, TimingMetric, UsageProjects, UsageReport, UsageSessions,
-    UsageSnapshot, AGENT_IDS,
+    stable_hash, AgentCost, AgentQuotaView, AgentReportRow, AgentSummary, CollectionSelection,
+    CostSummary, DayUsage, IndexingView, ModelRequestTiming, ModelSummary, ProjectSummary,
+    QuotaView, SeriesPoint, SessionSummary, SourceView, SyncView, TimingMetric, UsageProjects,
+    UsageReport, UsageSessions, UsageSnapshot, AGENT_IDS,
 };
 use crate::i18n::{self, Lang};
 use crate::pricing;
@@ -48,6 +48,7 @@ const PARSE_BUDGET: StdDuration = StdDuration::from_millis(1500);
 
 #[derive(Default)]
 pub struct ScanReport {
+    selection: CollectionSelection,
     discovered: HashMap<String, usize>,
     refreshed: HashMap<String, usize>,
     errors: HashMap<String, usize>,
@@ -56,6 +57,15 @@ pub struct ScanReport {
     /// 非空 → 该 Agent 标"数据不完整"，原因原样展示。
     coverage_gaps: HashMap<String, Vec<String>>,
     backfill_pending: usize,
+}
+
+impl ScanReport {
+    pub fn for_selection(selection: &CollectionSelection) -> Self {
+        Self {
+            selection: selection.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -381,12 +391,12 @@ fn with_read_snapshot<T>(
     }
 }
 
-pub fn scan_and_prune(database_path: &Path) -> Result<ScanReport> {
+pub fn scan_and_prune(database_path: &Path, selection: &CollectionSelection) -> Result<ScanReport> {
     let mut connection = storage::open_database(database_path)?;
     let now = Utc::now().timestamp_millis();
     let retention_cutoff = now - Duration::days(RETENTION_DAYS).num_milliseconds();
-    let report = ingest_sources(&mut connection, retention_cutoff)?;
-    storage::prune_missing_sources(&mut connection)?;
+    let report = ingest_sources(&mut connection, retention_cutoff, selection)?;
+    storage::prune_missing_sources(&mut connection, selection)?;
     storage::prune_old_events(&connection, retention_cutoff)?;
     // 预先落盘稳定设备标识，避免后续只读连接上的 sync_view 因首次写设置而失败。
     let _ = sync::device_identity(&connection);
@@ -398,11 +408,12 @@ pub fn refresh_quotas(
     database_path: &Path,
     quota_cache: &quota::QuotaCache,
     force: bool,
+    selection: &CollectionSelection,
 ) -> Result<()> {
     let connection = storage::open_database(database_path)?;
     // 同 scan_and_prune：只读快照在无扫描时也可能先于首次扫描执行。
     let _ = sync::device_identity(&connection);
-    quota::refresh_all(&connection, quota_cache, force)
+    quota::refresh_all(&connection, quota_cache, force, selection)
 }
 
 pub fn read_snapshot(
@@ -428,14 +439,16 @@ pub fn read_snapshot(
     query_snapshot(&connection, period, report)
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub fn build_snapshot(
     database_path: &Path,
     period: &str,
     quota_cache: &quota::QuotaCache,
     force: bool,
+    selection: &CollectionSelection,
 ) -> Result<UsageSnapshot> {
-    let report = scan_and_prune(database_path)?;
-    refresh_quotas(database_path, quota_cache, force)?;
+    let report = scan_and_prune(database_path, selection)?;
+    refresh_quotas(database_path, quota_cache, force, selection)?;
     read_snapshot(database_path, period, report)
 }
 
@@ -942,26 +955,39 @@ fn global_event_bounds(connection: &Connection) -> Result<(Option<i64>, Option<i
 
 /// 按固定的保留期视界摄取日志。需要解析的源按 mtime 倒序排队，在时间预算内尽量
 /// 解析；没轮到的记进 `report.backfill_pending`，由界面显式标注为「补齐中」。
-fn ingest_sources(connection: &mut Connection, horizon_ms: i64) -> Result<ScanReport> {
-    let cursor_enabled = storage::get_flag(connection, CURSOR_USAGE_SETTING_KEY)?;
-    let adapters: Vec<Box<dyn AgentAdapter>> = vec![
-        Box::new(CodexAdapter::detected()),
-        Box::new(ClaudeAdapter::detected()),
-        Box::new(ZcodeAdapter::detected()),
-        Box::new(OpencodeAdapter::detected()),
-        Box::new(KimiAdapter::detected()),
-        Box::new(AntigravityAdapter::detected()),
-        Box::new(WorkbuddyAdapter::detected()),
-        Box::new(GrokAdapter::detected()),
-        Box::new(PiAdapter::detected()),
-        Box::new(HermesAdapter::detected()),
-        Box::new(MinimaxAdapter::detected()),
-        Box::new(DshAdapter::detected()),
-        Box::new(AicrossAdapter::detected()),
-        Box::new(CursorAdapter::detected(cursor_enabled)),
-    ];
+fn ingest_sources(
+    connection: &mut Connection,
+    horizon_ms: i64,
+    selection: &CollectionSelection,
+) -> Result<ScanReport> {
+    let mut adapters: Vec<Box<dyn AgentAdapter>> = Vec::new();
+    macro_rules! include_adapter {
+        ($id:literal, $adapter:expr) => {
+            if selection.scans($id) {
+                adapters.push(Box::new($adapter));
+            }
+        };
+    }
+    include_adapter!("codex", CodexAdapter::detected());
+    include_adapter!("claude", ClaudeAdapter::detected());
+    include_adapter!("zcode", ZcodeAdapter::detected());
+    include_adapter!("opencode", OpencodeAdapter::detected());
+    include_adapter!("kimi", KimiAdapter::detected());
+    include_adapter!("antigravity", AntigravityAdapter::detected());
+    include_adapter!("workbuddy", WorkbuddyAdapter::detected());
+    include_adapter!("grok", GrokAdapter::detected());
+    include_adapter!("pi", PiAdapter::detected());
+    include_adapter!("hermes", HermesAdapter::detected());
+    include_adapter!("minimax", MinimaxAdapter::detected());
+    include_adapter!("dsh", DshAdapter::detected());
+    include_adapter!("aicross", AicrossAdapter::detected());
+    include_adapter!(
+        "cursor",
+        CursorAdapter::detected(storage::get_flag(connection, CURSOR_USAGE_SETTING_KEY)?)
+    );
+
     let stored_states = storage::load_source_states(connection)?;
-    let mut report = ScanReport::default();
+    let mut report = ScanReport::for_selection(selection);
     let mut queue: Vec<(usize, SourceCandidate)> = Vec::new();
 
     for (index, adapter) in adapters.iter().enumerate() {
@@ -1233,7 +1259,7 @@ fn query_snapshot_at_inner(
     };
 
     // 安装探针只碰文件系统与已配置的凭据，一次快照查一遍即可。
-    let installed = detect::installed_agents();
+    let installed = detect::installed_agents(&report.selection);
 
     add_collected_model_timings(connection, start_ms, end_ms, &mut model_totals)?;
     let mut models: Vec<ModelSummary> = model_totals
@@ -1257,12 +1283,25 @@ fn query_snapshot_at_inner(
             AGENT_IDS
                 .iter()
                 .map(|agent| {
-                    let windows = load_visible_agent_quota_windows(connection, agent, now_ms)?;
+                    let windows = if !report.selection.contains(agent) {
+                        Vec::new()
+                    } else {
+                        load_visible_agent_quota_windows(connection, agent, now_ms)?
+                    };
                     // 只在确实没有可用窗口时才带原因；有数字了就没什么好解释的。
-                    let note = if *agent == "claude"
+                    let note = if report.selection.contains(agent)
                         && !windows.iter().any(|window| window.view.available)
                     {
-                        claude_oauth::last_failure(connection)?.map(|failure| failure.message)
+                        match *agent {
+                            "claude" => claude_oauth::last_failure(connection)?
+                                .map(|failure| failure.message),
+                            "deepseek" if !installed.contains(agent) => Some(i18n::tr_in!(
+                                lang,
+                                "可在「设置 → 数据来源」配置 DeepSeek 官方 API Key。",
+                                "Set a DeepSeek API key in Settings → Data sources."
+                            )),
+                            _ => None,
+                        }
                     } else {
                         None
                     };
@@ -1964,8 +2003,8 @@ fn source_views(lang: Lang, report: ScanReport, sync_status: Option<SyncView>) -
             i18n::tr_in!(lang, "DeepSeek 官方余额", "DeepSeek official balance"),
             i18n::tr_in!(
                 lang,
-                "官方 user/balance 接口，Bearer 鉴权；余额是金额不是百分比窗口（按币种分列，不参与低额度告警）；凭据依次尝试 DEEPSEEK_API_KEY 环境变量、OpenCode auth.json 与 pi auth.json 的 deepseek key。",
-                "Official user/balance endpoint with Bearer authentication. The balance is an amount, not a percentage window (listed per currency and excluded from low-quota alerts). Credentials are tried in order: the DEEPSEEK_API_KEY environment variable, then the deepseek key in OpenCode auth.json and pi auth.json."
+                "通过官方接口按币种显示账户余额。可在「设置 → 数据来源」填写 API Key，或使用环境变量和已配置的 OpenCode、pi 凭据。",
+                "Shows the account balance by currency using the official API. Enter an API key in Settings → Data sources or use existing credentials from the environment, OpenCode, or pi."
             ),
         ),
         local(
@@ -2148,6 +2187,13 @@ fn source_views(lang: Lang, report: ScanReport, sync_status: Option<SyncView>) -
         });
     }
 
+    views.retain(|source| {
+        source.kind == "sync"
+            || source
+                .id
+                .split_once('-')
+                .is_some_and(|(id, _)| report.selection.scans(id))
+    });
     views
 }
 
@@ -3029,6 +3075,29 @@ mod tests {
         assert_eq!(result.total_sessions, 305);
         assert!(result.truncated);
         assert_eq!(result.sessions.len(), 300);
+    }
+
+    #[test]
+    fn only_selected_sources_report_coverage_gaps() {
+        for selected in [["workbuddy", "opencode"], ["codex", "opencode"]] {
+            let selection = CollectionSelection::from_ids(selected);
+            let mut report = ScanReport::for_selection(&selection);
+            report
+                .coverage_gaps
+                .insert("workbuddy".into(), vec!["legacy database".into()]);
+            report
+                .coverage_gaps
+                .insert("opencode".into(), vec!["other source gap".into()]);
+            let sources = source_views(Lang::Zh, report, None);
+            let workbuddy = sources.iter().find(|source| source.id == "workbuddy-local");
+            assert_eq!(
+                workbuddy.map(|source| source.quality.as_str()),
+                selection.contains("workbuddy").then_some("partial")
+            );
+            assert!(sources
+                .iter()
+                .any(|source| source.id == "opencode-local" && source.quality == "partial"));
+        }
     }
 
     #[test]
@@ -4444,6 +4513,40 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local WorkBuddy or CodeBuddy session files"]
+    fn live_agent_selection_scans_only_enabled_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("usage.sqlite3");
+        let paused = scan_and_prune(&database, &CollectionSelection::from_ids(["codex"])).unwrap();
+        assert!(paused.discovered.contains_key("codex"));
+        assert!(!paused.discovered.contains_key("claude"));
+        assert!(!paused.discovered.contains_key("workbuddy"));
+        assert!(!paused.coverage_gaps.contains_key("workbuddy"));
+        let paused = read_snapshot(&database, "today", paused).unwrap();
+        assert!(!paused
+            .sources
+            .iter()
+            .any(|source| source.id == "workbuddy-local"));
+
+        let selected =
+            scan_and_prune(&database, &CollectionSelection::from_ids(["workbuddy"])).unwrap();
+        assert_eq!(selected.discovered.len(), 1);
+        assert!(
+            selected
+                .discovered
+                .get("workbuddy")
+                .copied()
+                .unwrap_or_default()
+                > 0
+        );
+        let selected = read_snapshot(&database, "today", selected).unwrap();
+        assert!(selected
+            .sources
+            .iter()
+            .any(|source| source.id == "workbuddy-local"));
+    }
+
+    #[test]
     #[ignore = "reads the current user's local Codex and Claude Code logs"]
     fn live_snapshot_smoke_test() {
         let database = std::env::temp_dir().join(format!(
@@ -4452,7 +4555,14 @@ mod tests {
             Utc::now().timestamp_millis()
         ));
         let quota_cache = Mutex::new(HashMap::new());
-        let snapshot = build_snapshot(&database, "today", &quota_cache, false).unwrap();
+        let snapshot = build_snapshot(
+            &database,
+            "today",
+            &quota_cache,
+            false,
+            &CollectionSelection::default(),
+        )
+        .unwrap();
         println!(
             "live snapshot: total={}, codex={}, claude={}, quota_available={}, quota_remaining={:.1}, quota_source={}",
             snapshot.total_tokens,
@@ -4500,10 +4610,11 @@ mod tests {
         ));
         let quota_cache = Mutex::new(HashMap::new());
         let before = crate::child_process::spawned_on_this_thread();
-        build_snapshot(&database, "today", &quota_cache, false).unwrap();
+        let selection = CollectionSelection::default();
+        build_snapshot(&database, "today", &quota_cache, false, &selection).unwrap();
         let first = crate::child_process::spawned_on_this_thread();
         for _ in 0..5 {
-            build_snapshot(&database, "today", &quota_cache, false).unwrap();
+            build_snapshot(&database, "today", &quota_cache, false, &selection).unwrap();
         }
         let steady = crate::child_process::spawned_on_this_thread();
         std::fs::remove_file(&database).ok();

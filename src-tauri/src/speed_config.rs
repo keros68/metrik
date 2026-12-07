@@ -5,13 +5,12 @@
 //! journal before replacing the client file also makes an interrupted install
 //! recoverable: uninstall only restores values that still match our writes.
 
+use crate::local_file::write_atomic;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 use toml_edit::{Document, Item, Table};
@@ -22,7 +21,6 @@ const CODEX_ENDPOINT: &str = "http://127.0.0.1:46319/codex/v1/traces";
 const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OWNERSHIP_BYTES: usize = 64 * 1024;
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
-static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -895,58 +893,6 @@ impl Loaded {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| anyhow!("Invalid timing settings path"))?;
-    fs::create_dir_all(directory)
-        .map_err(|_| anyhow!("Cannot create timing settings directory"))?;
-    let permissions = if private {
-        None
-    } else {
-        fs::metadata(path)
-            .ok()
-            .map(|metadata| metadata.permissions())
-    };
-    if permissions
-        .as_ref()
-        .is_some_and(|permissions| permissions.readonly())
-    {
-        bail!("Timing client settings are read-only");
-    }
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    let temporary = PathBuf::from(temporary);
-    let mut created = false;
-    let result = (|| -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        created = true;
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() && created {
-        let _ = fs::remove_file(&temporary);
-    }
-    result.map_err(|_| anyhow!("Cannot atomically write timing configuration"))
-}
-
 fn record_and_apply(
     journal_path: &Path,
     journal: &[u8],
@@ -970,6 +916,9 @@ fn record_and_apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
     struct Fixture {
         root: PathBuf,

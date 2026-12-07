@@ -10,6 +10,7 @@ mod detect;
 mod domain;
 mod engine;
 mod i18n;
+mod local_file;
 #[cfg(target_os = "macos")]
 mod macos;
 mod pi_providers;
@@ -34,7 +35,7 @@ mod sync;
 mod widget_snapshot;
 
 use anyhow::{Context, Result};
-use domain::{UsageProjects, UsageReport, UsageSessions, UsageSnapshot};
+use domain::{CollectionSelection, UsageProjects, UsageReport, UsageSessions, UsageSnapshot};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
@@ -432,11 +433,66 @@ fn resolve_database_path(legacy_database: &Path, local_database: &Path) -> Resul
     }
 }
 
+fn refresh_widget_agents(
+    database_path: &Path,
+    requested: Option<Vec<String>>,
+    seed: bool,
+) -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        let requested = requested.map(|agents| widget_snapshot::normalize_agent_filter(&agents));
+        storage::open_database(database_path)
+            .and_then(|connection| {
+                let saved = storage::get_app_setting(
+                    &connection,
+                    widget_snapshot::AGENT_FILTER_SETTING_KEY,
+                )?;
+                // Once seeded, the saved selection wins over older window state.
+                let (resolved, should_persist) =
+                    widget_snapshot::resolve_agent_filter(saved.as_deref(), requested.as_deref());
+                if seed && should_persist {
+                    storage::set_app_setting(
+                        &connection,
+                        widget_snapshot::AGENT_FILTER_SETTING_KEY,
+                        &serde_json::to_string(&resolved)?,
+                    )?;
+                }
+                Ok(resolved)
+            })
+            .unwrap_or_else(|error| {
+                eprintln!("Metrik could not read its WidgetKit Agent selection ({error:#})");
+                requested.filter(|agents| !agents.is_empty())
+            })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (database_path, seed);
+        requested
+    }
+}
+
+fn collection_selection(
+    widget_agents: Option<&[String]>,
+    strip_agents: Option<&[String]>,
+) -> CollectionSelection {
+    let widget = widget_agents.map_or_else(
+        || vec!["codex", "claude"],
+        |agents| agents.iter().map(String::as_str).collect(),
+    );
+    let strip = if cfg!(target_os = "macos") {
+        &[]
+    } else {
+        strip_agents.unwrap_or_default()
+    };
+    CollectionSelection::from_ids(widget.into_iter().chain(strip.iter().map(String::as_str)))
+}
+
 #[tauri::command]
 async fn usage_snapshot(
     period: String,
     force: Option<bool>,
     widget_agents: Option<Vec<String>>,
+    strip_agents: Option<Vec<String>>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<UsageSnapshot, String> {
@@ -448,15 +504,23 @@ async fn usage_snapshot(
     run_blocking(move || {
         // 本地日志扫描与官方额度网络拉取各自持独立互斥锁：慢速远端配额端点
         // 绝不阻塞本地日志扫描、设置读写或只读页面打开。
-        let report = {
+        let (report, selection, widget_agents) = {
             let _gate = lock_scan(&scan_gate)?;
-            engine::scan_and_prune(&database_path)?
+            let widget_agents = refresh_widget_agents(&database_path, widget_agents, true);
+            let selection = collection_selection(widget_agents.as_deref(), strip_agents.as_deref());
+            let report = engine::scan_and_prune(&database_path, &selection)?;
+            (report, selection, widget_agents)
         };
         {
             let _qgate = quota_gate
                 .lock()
                 .map_err(|_| anyhow::anyhow!("quota refresh lock poisoned"))?;
-            engine::refresh_quotas(&database_path, &quota_cache, force.unwrap_or(false))?;
+            engine::refresh_quotas(
+                &database_path,
+                &quota_cache,
+                force.unwrap_or(false),
+                &selection,
+            )?;
         }
         let snapshot = engine::read_snapshot(&database_path, &period, report)?;
 
@@ -479,46 +543,8 @@ async fn usage_snapshot(
             eprintln!("Metrik quota notification failed: {error}");
         }
 
-        // WidgetKit 只存在于 macOS；其它平台上这个参数没有消费者，
-        // 显式标记已读，避免 clippy 的 unused-variables 报警。
         #[cfg(not(target_os = "macos"))]
-        let _ = &widget_agents;
-
-        #[cfg(target_os = "macos")]
-        let requested_widget_agents = widget_agents
-            .as_deref()
-            .map(widget_snapshot::normalize_agent_filter);
-
-        #[cfg(target_os = "macos")]
-        let widget_agents = storage::open_database(&database_path)
-            .and_then(|connection| {
-                let saved = storage::get_app_setting(
-                    &connection,
-                    widget_snapshot::AGENT_FILTER_SETTING_KEY,
-                )?;
-
-                // 数据轮询不是设置写入通道：一旦有权威选择，任何窗口携带的旧
-                // widget_agents 都只能被忽略。首次升级没有保存值时，才用调用
-                // 窗口的 localStorage 播种一次。
-                let (resolved, should_persist) = widget_snapshot::resolve_agent_filter(
-                    saved.as_deref(),
-                    requested_widget_agents.as_deref(),
-                );
-                if should_persist {
-                    let agents = resolved.as_ref().expect("initial selection is present");
-                    let encoded = serde_json::to_string(agents)?;
-                    storage::set_app_setting(
-                        &connection,
-                        widget_snapshot::AGENT_FILTER_SETTING_KEY,
-                        &encoded,
-                    )?;
-                }
-                Ok(resolved)
-            })
-            .unwrap_or_else(|error| {
-                eprintln!("Metrik could not read its WidgetKit Agent selection ({error:#})");
-                requested_widget_agents.filter(|agents| !agents.is_empty())
-            });
+        let _ = widget_agents;
 
         #[cfg(target_os = "macos")]
         if let Err(error) = widget_snapshot::persist(&snapshot, widget_agents.as_deref()) {
@@ -535,6 +561,8 @@ async fn usage_snapshot(
 #[tauri::command]
 async fn quota_snapshot(
     period: String,
+    widget_agents: Option<Vec<String>>,
+    strip_agents: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<UsageSnapshot, String> {
     let database_path = state.database_path.clone();
@@ -542,13 +570,19 @@ async fn quota_snapshot(
     let quota_cache = Arc::clone(&state.quota_cache);
 
     run_blocking(move || {
+        let widget_agents = refresh_widget_agents(&database_path, widget_agents, false);
+        let selection = collection_selection(widget_agents.as_deref(), strip_agents.as_deref());
         {
             let _qgate = quota_gate
                 .lock()
                 .map_err(|_| anyhow::anyhow!("quota refresh lock poisoned"))?;
-            engine::refresh_quotas(&database_path, &quota_cache, false)?;
+            engine::refresh_quotas(&database_path, &quota_cache, false, &selection)?;
         }
-        engine::read_snapshot(&database_path, &period, Default::default())
+        engine::read_snapshot(
+            &database_path,
+            &period,
+            engine::ScanReport::for_selection(&selection),
+        )
     })
     .await
 }
@@ -768,16 +802,33 @@ async fn export_csv(file_name: String, content: String) -> Result<String, String
 #[tauri::command]
 async fn rebuild_local_ledger(
     period: String,
+    widget_agents: Option<Vec<String>>,
+    strip_agents: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<UsageSnapshot, String> {
     let database_path = state.database_path.clone();
     let scan_gate = Arc::clone(&state.scan_gate);
+    let quota_gate = Arc::clone(&state.quota_gate);
     let quota_cache = Arc::clone(&state.quota_cache);
 
     run_blocking(move || {
-        let _gate = lock_scan(&scan_gate)?;
-        storage::reset_derived_ledger(&database_path)?;
-        engine::build_snapshot(&database_path, &period, &quota_cache, false)
+        let (report, selection) = {
+            let _gate = lock_scan(&scan_gate)?;
+            let widget_agents = refresh_widget_agents(&database_path, widget_agents, true);
+            let selection = collection_selection(widget_agents.as_deref(), strip_agents.as_deref());
+            storage::reset_derived_ledger(&database_path, &selection)?;
+            (
+                engine::scan_and_prune(&database_path, &selection)?,
+                selection,
+            )
+        };
+        {
+            let _gate = quota_gate
+                .lock()
+                .map_err(|_| anyhow::anyhow!("quota refresh lock poisoned"))?;
+            engine::refresh_quotas(&database_path, &quota_cache, false, &selection)?;
+        }
+        engine::read_snapshot(&database_path, &period, report)
     })
     .await
 }
@@ -933,6 +984,50 @@ async fn set_claude_oauth(
             guard.remove("claude");
         }
         Ok(claude_oauth::ClaudeOauth::detected().status(enabled))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn deepseek_key_status() -> Result<Option<&'static str>, String> {
+    run_blocking(|| Ok(coding_quota::deepseek_key_source())).await
+}
+
+#[tauri::command]
+async fn configure_deepseek_key(
+    api_key: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<&'static str>, String> {
+    let database_path = state.database_path.clone();
+    let quota_gate = Arc::clone(&state.quota_gate);
+    let quota_cache = Arc::clone(&state.quota_cache);
+    run_blocking(move || {
+        let key = api_key
+            .as_deref()
+            .map(|raw| {
+                coding_quota::normalize_deepseek_key(raw).ok_or_else(|| {
+                    anyhow::anyhow!(i18n::tr!(
+                        "请输入 DeepSeek 官方 API Key。",
+                        "Enter a DeepSeek API key."
+                    ))
+                })
+            })
+            .transpose()?;
+        let verified = key
+            .map(|key| coding_quota::verify_deepseek_key(key, std::time::Duration::from_secs(10)))
+            .transpose()?;
+        let _gate = quota_gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("quota refresh lock poisoned"))?;
+        let connection = storage::open_database(&database_path)?;
+        coding_quota::write_deepseek_key(key).with_context(|| {
+            i18n::tr!(
+                "无法更新本机保存的 DeepSeek API Key。",
+                "Couldn't update the locally saved DeepSeek API key."
+            )
+        })?;
+        quota::apply_deepseek_configuration(&connection, &quota_cache, verified)?;
+        Ok(coding_quota::deepseek_key_source())
     })
     .await
 }
@@ -3076,6 +3171,8 @@ pub fn run() {
             set_grokbot_quota,
             qoder_cookie_status,
             configure_qoder_cookie,
+            deepseek_key_status,
+            configure_deepseek_key,
             set_taskbar_button,
             set_window_bounds,
             set_tray_quota_icon,
@@ -3150,18 +3247,9 @@ pub fn publish_widget_snapshot_from_database(database_path: &Path) -> Result<Pat
     // 桌面组件），被外部定时器周期性起一次的本 helper 也能发现新产生的日志
     // 并刷新 WidgetKit snapshot。force=false 避免在旁路进程里触发配额 API 限流。
     let quota_cache: SharedQuotaCache = Arc::new(quota::QuotaCache::default());
-    let snapshot = engine::build_snapshot(database_path, "today", &quota_cache, false)?;
-    // 读回用户在设置里勾选并排过序的 Agent 列表（usage_snapshot command 会把它
-    // 持久化到 app_setting）。CLI 旁路刷新必须带上同一份顺序，否则 Widget 会回退
-    // 到 AGENT_IDS 的固定顺序，与用户在软件里的排列不一致。
-    let agent_filter = storage::open_database_read_only(database_path)
-        .ok()
-        .and_then(|connection| {
-            storage::get_app_setting(&connection, widget_snapshot::AGENT_FILTER_SETTING_KEY)
-                .ok()
-                .flatten()
-        })
-        .and_then(|encoded| serde_json::from_str::<Vec<String>>(&encoded).ok());
+    let agent_filter = refresh_widget_agents(database_path, None, false);
+    let selection = collection_selection(agent_filter.as_deref(), None);
+    let snapshot = engine::build_snapshot(database_path, "today", &quota_cache, false, &selection)?;
     widget_snapshot::persist(&snapshot, agent_filter.as_deref())
 }
 
