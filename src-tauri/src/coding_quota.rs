@@ -61,7 +61,7 @@
 //! 的数值直接存进 `remaining_percent`（与前端约好的契约，前端按 window_key 特判
 //! 渲染成金额），不 clamp（余额可以超过 100）；window_key 携带币种
 //! （`balance_cny`/`balance_usd`），余额没有重置概念，`resets_at_ms` 恒为 None。
-//! 凭据候选逐把尝试，先成功者胜：环境变量 `DEEPSEEK_API_KEY` → OpenCode
+//! 应用设置保存的 Key 指定查询账户。自动模式依次尝试环境变量 `DEEPSEEK_API_KEY`、OpenCode
 //! `auth.json` 的 `deepseek` provider → pi `auth.json` 的 `deepseek` provider。
 
 use crate::domain::QuotaSample;
@@ -72,7 +72,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 // GLM coding-plan 配额端点：国内 bigmodel 与国际 z.ai 两套，按 key 来源择一。
@@ -799,6 +799,9 @@ pub fn fetch_opencode_go_quota(timeout: Duration) -> Result<Vec<QuotaSample>> {
 /// DeepSeek 官方余额（配额-only 卡片）：多个来源都可能有 key（环境变量、
 /// OpenCode、pi），离线分不出哪把有效——同 GLM 先例逐把尝试，先成功者胜。
 pub fn fetch_deepseek_quota(timeout: Duration) -> Result<Vec<QuotaSample>> {
+    if let Some(key) = read_deepseek_key()? {
+        return verify_deepseek_key(&key, timeout);
+    }
     let candidates = resolve_deepseek_credentials();
     if candidates.is_empty() {
         bail!(tr!(
@@ -806,7 +809,7 @@ pub fn fetch_deepseek_quota(timeout: Duration) -> Result<Vec<QuotaSample>> {
             "No DeepSeek API key found (the DEEPSEEK_API_KEY environment variable, or the deepseek provider in OpenCode auth.json or pi auth.json)"
         ));
     }
-    let agent = http_agent(timeout);
+    let agent = deepseek_http_agent(timeout);
     let mut last_error = None;
     for key in &candidates {
         match fetch_deepseek_once(&agent, key) {
@@ -817,12 +820,29 @@ pub fn fetch_deepseek_quota(timeout: Duration) -> Result<Vec<QuotaSample>> {
     Err(last_error.expect("candidates 非空则必有错误"))
 }
 
+fn deepseek_http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(timeout)
+        .redirects(0)
+        .build()
+}
+
+pub fn verify_deepseek_key(key: &str, timeout: Duration) -> Result<Vec<QuotaSample>> {
+    fetch_deepseek_once(&deepseek_http_agent(timeout), key)
+}
+
 fn fetch_deepseek_once(agent: &ureq::Agent, key: &str) -> Result<Vec<QuotaSample>> {
     let result = agent
         .get(DEEPSEEK_BALANCE_URL)
         .set("Authorization", &format!("Bearer {key}"))
         .set("Accept", "application/json")
         .call();
+    if matches!(&result, Err(ureq::Error::Status(401 | 403, _))) {
+        bail!(tr!(
+            "DeepSeek 拒绝了此 API Key，请检查它是否有效。",
+            "DeepSeek rejected this API key. Check that it is valid."
+        ));
+    }
     let json = response_json("DeepSeek", Subject::Balance, result)?;
     require_samples(
         parse_deepseek_quota(&json),
@@ -1279,9 +1299,67 @@ fn resolve_deepseek_credentials() -> Vec<String> {
     candidates
 }
 
-/// 安装探针用：三处凭据落点里有任意一把 DeepSeek key 即算检测到。
+fn deepseek_key_path() -> Option<PathBuf> {
+    Some(
+        dirs::data_local_dir()?
+            .join("app.metrik.desktop")
+            .join("deepseek-api-key.txt"),
+    )
+}
+
+pub fn normalize_deepseek_key(raw: &str) -> Option<&str> {
+    let key = raw.trim();
+    (!key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic())).then_some(key)
+}
+
+pub fn read_deepseek_key() -> Result<Option<String>> {
+    let Some(path) = deepseek_key_path() else {
+        return Ok(None);
+    };
+    match std::fs::read_to_string(path) {
+        Ok(raw) => normalize_deepseek_key(&raw)
+            .map(|key| Some(key.to_owned()))
+            .with_context(|| {
+                tr!(
+                    "本机保存的 DeepSeek API Key 无法读取。",
+                    "Couldn't read the saved DeepSeek API key."
+                )
+            }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| {
+            tr!(
+                "本机保存的 DeepSeek API Key 无法读取。",
+                "Couldn't read the saved DeepSeek API key."
+            )
+        }),
+    }
+}
+
+pub fn write_deepseek_key(key: Option<&str>) -> Result<()> {
+    let path = deepseek_key_path().context("Couldn't find the local data folder")?;
+    write_deepseek_key_file(&path, key)
+}
+
+fn write_deepseek_key_file(path: &Path, key: Option<&str>) -> Result<()> {
+    if let Some(key) = key {
+        crate::local_file::write_atomic(path, key.as_bytes(), true)?;
+    } else if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+pub fn deepseek_key_source() -> Option<&'static str> {
+    if deepseek_key_path().is_some_and(|path| path.is_file()) {
+        return Some("file");
+    }
+    (!resolve_deepseek_credentials().is_empty()).then_some("automatic")
+}
+
 pub fn deepseek_credential_available() -> bool {
-    !resolve_deepseek_credentials().is_empty()
+    deepseek_key_source().is_some()
 }
 
 #[derive(Deserialize)]
@@ -2460,6 +2538,26 @@ mod tests {
 
     /// 打真实 DeepSeek 余额接口的烟测。需要 DEEPSEEK_API_KEY 或 OpenCode/pi
     /// auth.json 里有 deepseek 的 key。
+    #[test]
+    fn deepseek_key_file_replaces_and_clears_the_configured_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("deepseek-api-key.txt");
+        write_deepseek_key_file(&path, Some("first-key")).unwrap();
+        write_deepseek_key_file(&path, Some("second-key")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second-key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        write_deepseek_key_file(&path, None).unwrap();
+        write_deepseek_key_file(&path, None).unwrap();
+        assert!(!path.exists());
+    }
+
     #[test]
     #[ignore = "reads local DeepSeek credentials and calls the live balance API"]
     fn live_deepseek_quota_smoke_test() {

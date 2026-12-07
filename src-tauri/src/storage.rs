@@ -1,4 +1,4 @@
-use crate::domain::{ParsedSource, QuotaSample, TokenVector, UsageEvent};
+use crate::domain::{CollectionSelection, ParsedSource, QuotaSample, TokenVector, UsageEvent};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use rusqlite::{
@@ -101,23 +101,47 @@ pub fn open_database_read_only(path: &Path) -> Result<Connection> {
 /// Clears only Metrik's derived ledger rows so the source adapters can rebuild
 /// them from the Agent logs. The database file and any unmanaged tables stay in
 /// place; this function never opens or mutates a stored source locator.
-pub fn reset_derived_ledger(path: &Path) -> Result<()> {
+pub fn reset_derived_ledger(path: &Path, selection: &CollectionSelection) -> Result<()> {
     let mut connection = open_database(path)?;
-    reset_derived_ledger_connection(&mut connection)
+    reset_derived_ledger_connection(&mut connection, selection)
 }
 
-fn reset_derived_ledger_connection(connection: &mut Connection) -> Result<()> {
+fn reset_derived_ledger_connection(
+    connection: &mut Connection,
+    selection: &CollectionSelection,
+) -> Result<()> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("failed to begin local ledger reset")?;
-    transaction
-        .execute_batch(
-            "DELETE FROM event_extra_source;
-             DELETE FROM usage_event;
-             DELETE FROM quota_snapshot;
-             DELETE FROM scan_source;",
-        )
-        .context("failed to clear derived usage tables")?;
+    let sources = {
+        let mut statement =
+            transaction.prepare("SELECT source_seq, adapter_id FROM scan_source")?;
+        let mut rows = statement.query([])?;
+        let mut sources = Vec::new();
+        while let Some(row) = rows.next()? {
+            if selection.scans(&row.get::<_, String>(1)?) {
+                sources.push(row.get::<_, i64>(0)?);
+            }
+        }
+        sources
+    };
+    // Source ownership can differ from the displayed quota identity for routed usage.
+    drop_sources(&transaction, &sources)?;
+    let providers = {
+        let mut statement =
+            transaction.prepare("SELECT DISTINCT adapter_id FROM quota_snapshot")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for provider in providers
+        .into_iter()
+        .filter(|id| selection.refreshes_quota(id))
+    {
+        transaction.execute(
+            "DELETE FROM quota_snapshot WHERE adapter_id = ?1",
+            [provider],
+        )?;
+    }
     transaction
         .commit()
         .context("failed to commit local ledger reset")?;
@@ -691,19 +715,28 @@ pub fn upsert_quota(connection: &Connection, quota: &QuotaSample) -> Result<()> 
     Ok(())
 }
 
-pub fn prune_missing_sources(connection: &mut Connection) -> Result<()> {
-    let mut statement = connection.prepare("SELECT source_seq, locator FROM scan_source")?;
+pub fn prune_missing_sources(
+    connection: &mut Connection,
+    selection: &CollectionSelection,
+) -> Result<()> {
+    let mut statement =
+        connection.prepare("SELECT source_seq, locator, adapter_id FROM scan_source")?;
     let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             PathBuf::from(row.get::<_, String>(1)?),
+            row.get::<_, String>(2)?,
         ))
     })?;
     let missing: Vec<i64> = rows
         .filter_map(Result::ok)
         // `antigravity://` 这类 RPC 定位符不在磁盘上，存在性判断对它们无意义。
-        .filter(|(_, locator)| !locator.to_string_lossy().contains("://") && !locator.exists())
-        .map(|(source_seq, _)| source_seq)
+        .filter(|(_, locator, adapter)| {
+            selection.scans(adapter)
+                && !locator.to_string_lossy().contains("://")
+                && !locator.exists()
+        })
+        .map(|(source_seq, _, _)| source_seq)
         .collect();
     drop(statement);
 
@@ -712,16 +745,21 @@ pub fn prune_missing_sources(connection: &mut Connection) -> Result<()> {
     }
 
     let transaction = connection.transaction()?;
+    drop_sources(&transaction, &missing)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn drop_sources(transaction: &Transaction<'_>, sources: &[i64]) -> Result<()> {
     let mut orphan_candidates = Vec::new();
-    for source_seq in missing {
-        orphan_candidates.extend(detach_source_observations(&transaction, source_seq)?);
+    for &source_seq in sources {
+        orphan_candidates.extend(detach_source_observations(transaction, source_seq)?);
         transaction.execute(
             "DELETE FROM scan_source WHERE source_seq = ?1",
             [source_seq],
         )?;
     }
-    delete_orphan_events(&transaction, &orphan_candidates)?;
-    transaction.commit()?;
+    delete_orphan_events(transaction, &orphan_candidates)?;
     Ok(())
 }
 
@@ -1077,7 +1115,7 @@ mod tests {
         )
         .unwrap();
 
-        prune_missing_sources(&mut connection).unwrap();
+        prune_missing_sources(&mut connection, &CollectionSelection::default()).unwrap();
 
         let adapters: Vec<String> = connection
             .prepare("SELECT adapter_id FROM usage_event")
@@ -1148,6 +1186,46 @@ mod tests {
     }
 
     #[test]
+    fn paused_sources_keep_their_ledger_through_pruning_and_rebuild() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(include_str!("../migrations/001_init.sql"))
+            .unwrap();
+        for adapter in ["workbuddy", "codex"] {
+            let fixture = UsageEvent::new(
+                adapter,
+                "event".into(),
+                10,
+                "session".into(),
+                None,
+                TokenVector {
+                    output: 1,
+                    ..TokenVector::default()
+                },
+                "exact",
+            );
+            replace_source(&mut connection, &source(adapter, adapter, vec![fixture]), 0).unwrap();
+        }
+        connection
+            .execute(
+                "UPDATE scan_source SET locator = 'missing.jsonl' WHERE adapter_id = 'workbuddy'",
+                [],
+            )
+            .unwrap();
+        let selection = CollectionSelection::from_ids(["codex"]);
+        prune_missing_sources(&mut connection, &selection).unwrap();
+        reset_derived_ledger_connection(&mut connection, &selection).unwrap();
+        for table in ["scan_source", "usage_event"] {
+            let adapter: String = connection
+                .query_row(&format!("SELECT adapter_id FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(adapter, "workbuddy");
+        }
+    }
+
+    #[test]
     fn ledger_reset_clears_only_managed_derived_rows() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection
@@ -1173,7 +1251,7 @@ mod tests {
             )
             .unwrap();
 
-        reset_derived_ledger_connection(&mut connection).unwrap();
+        reset_derived_ledger_connection(&mut connection, &CollectionSelection::default()).unwrap();
 
         for table in [
             "scan_source",

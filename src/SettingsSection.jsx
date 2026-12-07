@@ -4,12 +4,14 @@ import { CodexCreditsCard, QuotaAlertsCard } from "./QuotaSettings.jsx";
 import { LanguageCard } from "./LanguageSettings.jsx";
 import { formatDateTime, formatNumber, t } from "./i18n.js";
 import {
+  configureDeepSeekKey,
   configureQoderCookie,
   configureSync,
   getAntigravityHookStatus,
   getClaudeHookStatus,
   getClaudeOauthStatus,
   getCursorUsageStatus,
+  getDeepSeekKeyStatus,
   getGrokbotQuotaStatus,
   getQoderCookieStatus,
   getResponseSpeedStatus,
@@ -747,6 +749,7 @@ function AgentsDisplayCard({ widgetAgents, onToggleWidgetAgent, onMoveWidgetAgen
       <h2>{t("显示的 Agent")}</h2>
       <p className="settings-muted">
         {t("勾选即展示（至少保留一个），勾选顺序即显示顺序，↑ 上移。")}
+        {" "}{t("在任一列表勾选 Agent 后采集用量和配额，取消所有勾选后保留历史用量。")}
       </p>
       <div className="settings-agent-columns">
         <AgentListColumn
@@ -1024,6 +1027,87 @@ function ResponseSpeedCollectionCard({ onSnapshotRefresh }) {
         {loading ? t("读取中…") : t("刷新采集状态")}
       </button>
       <FeedbackLine feedback={feedback} />
+    </div>
+  );
+}
+
+function DeepSeekBalanceCard({ onSnapshotRefresh }) {
+  const desktop = isDesktop();
+  const [source, setSource] = useState(undefined);
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+
+  useEffect(() => {
+    if (!desktop) return undefined;
+    let cancelled = false;
+    getDeepSeekKeyStatus().then((value) => {
+      if (!cancelled) setSource(value);
+    }).catch(() => {
+      if (!cancelled) {
+        setSource(null);
+        setFeedback({ tone: "error", text: "无法读取 DeepSeek 配置状态。" });
+      }
+    });
+    return () => { cancelled = true; };
+  }, [desktop]);
+
+  const apply = async (apiKey) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      setSource(await configureDeepSeekKey(apiKey));
+      setKey("");
+      setFeedback({ tone: "success", text: apiKey ? "已验证并保存 DeepSeek API Key。" : "已移除本机保存的 DeepSeek API Key。" });
+      onSnapshotRefresh?.();
+    } catch (error) {
+      setFeedback({ tone: "error", message: String(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="settings-card">
+      <h2>{t("DeepSeek 官方余额")}</h2>
+      <p className="settings-muted">
+        {t("填写 DeepSeek 官方 API Key 可指定查询的账户。Key 明文保存在本机应用数据目录，仅用于查询余额。")}
+        {" "}{t("在「Agent 与提醒」勾选 DeepSeek 后会定期刷新余额。")}
+      </p>
+      {desktop ? (
+        <>
+          <form className="settings-directory-row" onSubmit={(event) => {
+            event.preventDefault();
+            if (!busy && key.trim()) apply(key.trim());
+          }}>
+            <input
+              type="password"
+              value={key}
+              autoComplete="off"
+              spellCheck={false}
+              disabled={busy || source === undefined}
+              aria-label="DeepSeek API Key"
+              placeholder="DeepSeek API Key"
+              onChange={(event) => setKey(event.target.value)}
+            />
+            <button type="submit" className="ledger-button ledger-button--primary" disabled={busy || !key.trim()}>
+              {t("验证并保存")}
+            </button>
+          </form>
+          {source === "file" && (
+            <button type="button" className="ledger-button ledger-button--secondary" disabled={busy} onClick={() => apply(null)}>
+              {t("清除已保存的 Key")}
+            </button>
+          )}
+          <FeedbackLine feedback={feedback} />
+          <dl className="settings-status">
+            <div>
+              <dt>{t("状态")}</dt>
+              <dd>{t(source === undefined ? "读取中…" : source === "file" ? "已配置（本机保存）" : source === "automatic" ? "已检测到外部 Key" : "未配置 · 配额卡将显示不可用")}</dd>
+            </div>
+          </dl>
+        </>
+      ) : <p className="settings-muted">{t("浏览器演示模式：仅桌面应用可配置。")}</p>}
     </div>
   );
 }
@@ -1324,6 +1408,7 @@ export function SettingsSection({ onSnapshotRefresh, widgetAgents, onToggleWidge
               onSnapshotRefresh={onSnapshotRefresh}
             />
             <QoderQuotaCard onSnapshotRefresh={onSnapshotRefresh} />
+            <DeepSeekBalanceCard onSnapshotRefresh={onSnapshotRefresh} />
             <AccountSourceCard source="cursor" onSnapshotRefresh={onSnapshotRefresh} />
             <AccountSourceCard source="grokbot" onSnapshotRefresh={onSnapshotRefresh} />
             <CodexCreditsCard />

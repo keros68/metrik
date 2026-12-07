@@ -400,9 +400,8 @@ async function loadUsageSnapshot(period = "today", options = {}) {
     return await invoke("usage_snapshot", {
       period,
       force: !!options.force,
-      // 用户在设置里勾选的小组件 Agent；后端只把这个列表用于 WidgetKit 快照过滤，
-      // 返回给前端的完整快照不受影响。null = 不过滤。
-      widgetAgents: Array.isArray(options.widgetAgents) ? options.widgetAgents : null,
+      widgetAgents: options.widgetAgents ?? null,
+      stripAgents: options.stripAgents ?? null,
     });
   } catch (error) {
     console.warn("Unable to load live usage.", error);
@@ -410,13 +409,17 @@ async function loadUsageSnapshot(period = "today", options = {}) {
   }
 }
 
-async function loadQuotaSnapshot(period = "today") {
+async function loadQuotaSnapshot(period = "today", options = {}) {
   if (!isDesktop()) {
     return demoSnapshot(period);
   }
 
   try {
-    return await invoke("quota_snapshot", { period });
+    return await invoke("quota_snapshot", {
+      period,
+      widgetAgents: options.widgetAgents ?? null,
+      stripAgents: options.stripAgents ?? null,
+    });
   } catch (error) {
     console.warn("Unable to refresh quota snapshot.", error);
     return unavailableSnapshot(period);
@@ -737,13 +740,17 @@ async function exportCsvFile(fileName, content) {
   return invoke("export_csv", { fileName, content });
 }
 
-async function rebuildLocalLedger(period = "today") {
+async function rebuildLocalLedger(period = "today", options = {}) {
   if (!isDesktop()) {
     await new Promise((resolve) => setTimeout(resolve, 700));
     return demoSnapshot(period);
   }
 
-  return invoke("rebuild_local_ledger", { period });
+  return invoke("rebuild_local_ledger", {
+    period,
+    widgetAgents: options.widgetAgents ?? null,
+    stripAgents: options.stripAgents ?? null,
+  });
 }
 
 async function getSyncSettings() {
@@ -833,6 +840,14 @@ async function configureQoderCookie(cookie) {
     throw new Error(t("浏览器演示模式不能配置 Cookie"));
   }
   return invoke("configure_qoder_cookie", { cookie });
+}
+
+async function getDeepSeekKeyStatus() {
+  return invoke("deepseek_key_status");
+}
+
+async function configureDeepSeekKey(apiKey) {
+  return invoke("configure_deepseek_key", { apiKey });
 }
 
 async function getClaudeOauthStatus() {
@@ -936,4 +951,6 @@ export {
   setResponseSpeedCollection,
   getQoderCookieStatus,
   configureQoderCookie,
+  getDeepSeekKeyStatus,
+  configureDeepSeekKey,
 };

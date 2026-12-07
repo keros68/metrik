@@ -38,6 +38,47 @@ pub const AGENT_IDS: [&str; 17] = [
     "minimax",
 ];
 
+#[derive(Clone, Debug)]
+pub struct CollectionSelection(Vec<&'static str>);
+
+impl CollectionSelection {
+    pub fn from_ids<'a>(ids: impl IntoIterator<Item = &'a str>) -> Self {
+        let ids: std::collections::HashSet<_> = ids.into_iter().collect();
+        Self(
+            AGENT_IDS
+                .into_iter()
+                .filter(|id| ids.contains(id))
+                .collect(),
+        )
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains(&id)
+    }
+
+    pub fn scans(&self, source: &str) -> bool {
+        if source == "aicross" {
+            // The dispatcher replaces session logs for these runners.
+            return ["claude", "codex", "pi"].iter().any(|id| self.contains(id));
+        }
+        self.contains(source)
+    }
+
+    pub fn refreshes_quota(&self, provider: &str) -> bool {
+        self.contains(if provider == "kimiwork" {
+            "kimi"
+        } else {
+            provider
+        })
+    }
+}
+
+impl Default for CollectionSelection {
+    fn default() -> Self {
+        Self(AGENT_IDS.to_vec())
+    }
+}
+
 /// 对外展示名，与桌面快照、CLI JSON 共用一份，避免各出口各自漂移。
 pub fn agent_label(id: &str) -> &'static str {
     match id {
