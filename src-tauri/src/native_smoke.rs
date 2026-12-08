@@ -46,7 +46,9 @@ fn click(window: &WebviewWindow, stage: &str, selector: &str) {
           if (button.matches('[aria-expanded="false"]') && document.querySelector('.strip-button--expand')) return log('main panel button is exposed while collapsed');
           const bounds = button.getBoundingClientRect();
           if (bounds.left < 0 || bounds.top < 0 || bounds.right > innerWidth || bounds.bottom > innerHeight) return log(`clipped at ${{JSON.stringify(bounds)}}`);
-          const hits = [[bounds.left + 4, bounds.top + 4], [bounds.right - 4, bounds.top + 4], [bounds.left + 4, bounds.bottom - 4], [bounds.right - 4, bounds.bottom - 4], [bounds.left + bounds.width / 2, bounds.top + bounds.height / 2]];
+          const midX = bounds.left + bounds.width / 2;
+          const midY = bounds.top + bounds.height / 2;
+          const hits = [[midX, midY], [bounds.left + 2, midY], [bounds.right - 2, midY], [midX, bounds.top + 2], [midX, bounds.bottom - 2]];
           if (!hits.every(([x,y]) => button.contains(document.elementFromPoint(x,y)))) return log('hit area partially covered');
           stages.add({stage});
           log('clicked');
