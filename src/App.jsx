@@ -1793,6 +1793,8 @@ export function App() {
     });
   }, [handleSetSurfaceVisible]);
 
+  const handleOpenMainPanel = useCallback(() => handleWindowMode("expanded"), [handleWindowMode]);
+
   // 小组件上的更新提示点：点击直达主面板设置页。
   const handleOpenUpdate = useCallback(() => {
     if (isDesktop()) {
@@ -1914,6 +1916,7 @@ export function App() {
           orientation={stripOrientation}
           onToggleOrientation={handleToggleStripOrientation}
           onTogglePinned={handleTogglePinned}
+          onOpenMainPanel={handleOpenMainPanel}
           onDragScale={handleStripLiveDragScale}
           onCommitDragScale={handleStripCommitDragScale}
           availableUpdate={availableUpdate}
@@ -1940,7 +1943,7 @@ export function App() {
           onOpenSources={() => setDrawerOpen(true)}
           onTogglePinned={handleTogglePinned}
           onToggleTransparent={handleToggleTransparent}
-          onExpand={handleWindowMode}
+          onOpenMainPanel={handleOpenMainPanel}
           onToggleSurface={isDesktop() && !IS_MAC ? handleToggleSurface : undefined}
           surfaceVisibility={surfaceVisibility}
           onDragScale={handleCardLiveDragScale}

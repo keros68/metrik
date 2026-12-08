@@ -75,9 +75,8 @@ import { PeriodControl, PERIODS, sourceStatusCopy } from "./viewParts.jsx";
 // 内容测量观察器按真实渲染结果收敛——不同字体/DPI/缩放比例、有无更新点
 // 都不会再裁掉内容（曾因常量与 CSS 脱钩裁掉竖条最后一个按钮）。
 const STRIP_CELL_WIDTH = 54;
-// 控件区只剩状态灯/菜单入口那一个 26px 槽，两个平台一样：横条是外壳
-// padding 11 + 槽 26 + 格间距，竖条是外壳 padding 10 + 控件区 padding 4 + 槽 26。
-const STRIP_CHROME_WIDTH = 40;
+// 收起态的控件区预留主面板和状态灯 / 菜单各一个 26px 槽，槽间距 4px。
+const STRIP_CHROME_WIDTH = 70;
 // 条高的下限是 26px 的控件槽，不是格子内容（图标 16 + 上下 padding = 24）。
 const STRIP_BAR_HEIGHT = 28;
 // 竖条宽度由 26px 控件槽 + 外壳 padding 定死下限（32px）；42 留 10px 呼吸，
@@ -92,7 +91,7 @@ const STRIP_VCELL_HEIGHT = 46;
 // 横条宽度的收缩迟滞。一格 54px，所以 6px 远低于「真的少了一个 Agent」，
 // 又高于 DPI/zoom 取整带来的亚像素噪声。
 const STRIP_WIDTH_SHRINK_SLACK = 6;
-const STRIP_VCHROME_HEIGHT = 40;
+const STRIP_VCHROME_HEIGHT = 70;
 
 export function stripWindowSize(orientation, count) {
   const cells = Math.max(1, count);
@@ -253,6 +252,7 @@ export function WindowActions({
   theme,
   darkTheme,
   onThemeChange,
+  onOpenMainPanel,
   onTogglePinned,
   onToggleTransparent,
 }) {
@@ -265,6 +265,18 @@ export function WindowActions({
     <div className={`window-actions window-actions--${mode}`} aria-label={t("窗口操作")}>
       {mode === "expanded" && (
         <ThemeQuickToggle theme={theme} darkTheme={darkTheme} onThemeChange={onThemeChange} />
+      )}
+      {mode === "compact" && (
+        <button
+          type="button"
+          className="widget-expand"
+          onClick={onOpenMainPanel}
+          aria-label={t("打开主面板")}
+          title={t("打开主面板")}
+        >
+          <span>{t("主面板")}</span>
+          <ArrowsOutSimple size={14} weight="light" aria-hidden="true" />
+        </button>
       )}
       {mode === "compact" && !macMinimal && (
         <button
@@ -479,6 +491,7 @@ export function StripBar({
   orientation,
   onToggleOrientation,
   onTogglePinned,
+  onOpenMainPanel,
   onDragScale,
   onCommitDragScale,
   availableUpdate,
@@ -524,9 +537,7 @@ export function StripBar({
     window.clearTimeout(hoverOpenTimerRef.current);
     hoverOpenTimerRef.current = null;
   }, []);
-  // 控制按钮不再常驻：四个 26px 的槽在竖条上要吃掉 130px，比三个格子还高。
-  // 改成按需就地展开——点状态灯位上浮出的 … 把它们放出来，条身随之变长，
-  // 指针离开自动收回。窗口尺寸本来就跟着内容测量走，这里不用另外调窗。
+  // 固定和换向按钮从状态灯位的 … 就地展开，指针离开时收起。
   const closeStripControls = useCallback(() => {
     cancelHoverOpen();
     setHoveredDetail(null);
@@ -967,6 +978,17 @@ export function StripBar({
             />
           </span>
         )}
+        {!(pinned && IS_LINUX) && (
+          <button
+            type="button"
+            className="strip-button strip-button--expand"
+            onClick={onOpenMainPanel}
+            aria-label={t("打开主面板")}
+            title={t("打开主面板")}
+          >
+            <ArrowsOutSimple size={15} weight={buttonWeight} aria-hidden="true" />
+          </button>
+        )}
         {/* 状态灯与展开入口共用一个 26px 槽：… 绝对定位压在灯上，
             悬停或展开时互换，收起态因此一个像素都不多占。 */}
         <span
@@ -1060,7 +1082,7 @@ export function CompactWidget({
   onOpenSources,
   onTogglePinned,
   onToggleTransparent,
-  onExpand,
+  onOpenMainPanel,
   onToggleSurface,
   surfaceVisibility,
   onDragScale,
@@ -1251,7 +1273,7 @@ export function CompactWidget({
             glassTint={glassTint}
             macMinimal={IS_MAC}
             surfaceVisibility={surfaceVisibility}
-            onToggleMode={onExpand}
+            onOpenMainPanel={onOpenMainPanel}
             onToggleSurface={onToggleSurface}
             onTogglePinned={onTogglePinned}
             onToggleTransparent={onToggleTransparent}
@@ -1424,10 +1446,6 @@ export function CompactWidget({
             title={t("强制刷新官方配额与本地统计")}
           >
             <ArrowsClockwise size={13} weight="light" aria-hidden="true" />
-          </button>
-          <button type="button" className="widget-expand" onClick={() => onExpand("expanded")}>
-            <span>{t("主面板")}</span>
-            <ArrowsOutSimple size={16} weight="light" aria-hidden="true" />
           </button>
         </footer>
       </div>
