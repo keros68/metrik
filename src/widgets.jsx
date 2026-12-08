@@ -120,19 +120,18 @@ function measureStripVerticalContent(shell) {
   );
 }
 
-/// 横条目标宽度：格子按设计宽 54/格（图标 + 三位百分比是字体无关的有界
-/// 内容），控件区取实测自然宽（flex:none 永不被压缩；有无更新点、macOS
-/// 有无固定键都会变）。横条格子 flex:1 会拉伸填满窗口，布局测量推不出
-/// "窗口过宽"，所以格数部分必须用设计宽计算，窗口才能随格数增减伸缩。
+/// 横条按配额格的设计宽度计算。空状态文案和控件区使用实际宽度，
+/// 让不同语言、更新提示点和展开菜单的内容完整留在窗口内。
 function measureStripHorizontalTarget(shell) {
   const controls = shell.querySelector(".strip-controls");
   if (!controls) return null;
   const style = window.getComputedStyle(shell);
-  const cellCount = Math.max(1, shell.querySelectorAll(".strip-cell").length);
-  const controlsWidth = controls.getBoundingClientRect().width;
+  const emptyWidth = shell.querySelector(".strip-empty")?.getBoundingClientRect().width ?? 0;
+  const controlsWidth = controls.getBoundingClientRect().width
+    + parseFloat(window.getComputedStyle(controls).marginLeft);
   return horizontalStripTargetWidth({
-    cellCount,
-    cellWidth: STRIP_CELL_WIDTH,
+    cellCount: shell.querySelectorAll(".strip-cell").length,
+    cellWidth: Math.max(STRIP_CELL_WIDTH, emptyWidth),
     controlsWidth,
     paddingLeft: parseFloat(style.paddingLeft),
     paddingRight: parseFloat(style.paddingRight),

@@ -918,7 +918,7 @@ html:has(.strip-shell) #root {
 /* 横条保留一眼扫完的优势，不复制竖条的扩窗详情。旧版原生 title 已移除，
    这里只把信息组做成与新版竖条相同的轻量玻璃分组。 */
 .strip-shell--horizontal {
-  padding-inline: 6px 5px;
+  padding-inline: 6px 8px;
   gap: 4px;
 }
 
@@ -1292,6 +1292,11 @@ html[data-pinned-hover-driver="local"][data-pinned-hover-mode="hide"][data-pinne
   padding-left: 4px;
   color: var(--muted);
   font-size: 11px;
+}
+
+.strip-shell--horizontal .strip-empty {
+  flex: none;
+  white-space: nowrap;
 }
 
 .strip-shell--transparent .strip-empty { color: rgba(255, 255, 255, 0.6); }
