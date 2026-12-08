@@ -1,6 +1,6 @@
 [package]
 name = "metrik"
-version = "1.3.0"
+version = "1.4.0"
 description = "Local-first AI agent usage monitor"
 authors = ["keros68 <keros68@gmail.com>"]
 edition = "2021"
