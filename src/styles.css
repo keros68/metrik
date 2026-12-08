@@ -904,7 +904,7 @@ html:has(.strip-shell) #root {
 .strip-shell--vertical {
   flex-direction: column;
   align-items: stretch;
-  padding: 6px 3px 4px;
+  padding: 6px 3px 8px;
   gap: 4px;
 }
 
@@ -945,7 +945,7 @@ html:has(.strip-shell) #root {
 
 .strip-shell--horizontal .strip-controls {
   margin-left: 1px;
-  padding-left: 3px;
+  padding-left: 4px;
   box-shadow: -1px 0 color-mix(in srgb, currentColor 9%, transparent);
 }
 
@@ -969,7 +969,7 @@ html:has(.strip-shell) #root {
   width: 42px;
   height: max-content;
   max-height: calc(100dvh - var(--strip-rail-offset-y, 0px));
-  padding: 6px 3px 4px;
+  padding: 6px 3px 8px;
   gap: 4px;
   border-radius: 8px;
   background: var(--strip-detail-background);
@@ -1305,18 +1305,16 @@ html[data-pinned-hover-driver="local"][data-pinned-hover-mode="hide"][data-pinne
   display: flex;
   flex: none;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 
 .strip-shell--vertical .strip-controls {
   flex-direction: column;
   align-items: center;
-  gap: 4px;
   padding-top: 4px;
 }
 
-/* 状态点/更新点与按钮共用 26px 槽位：所有控件恒同心，
-   不再靠"各自恰好居中"的巧合（内容超窗挤压时曾错位）。 */
+/* 更新点和只读状态点与相邻按钮对齐。 */
 .strip-control-slot {
   display: grid;
   flex: none;
@@ -1332,14 +1330,6 @@ html[data-pinned-hover-driver="local"][data-pinned-hover-mode="hide"][data-pinne
   margin: 0;
 }
 
-/* … 与状态灯共用槽位，悬停或展开控制区时显示。 */
-.strip-control-slot--menu { position: relative; }
-
-/* 让位给 … 只能用 visibility：更新中的灯有一条跑在 opacity 上的呼吸动画，
-   动画优先级高于普通声明，写 opacity: 0 会让黄灯继续压在按钮上。 */
-.strip-shell:hover .strip-control-slot--menu .status-dot,
-.strip-controls--open .strip-control-slot--menu .status-dot { visibility: hidden; }
-
 .strip-button {
   display: grid;
   flex: none;
@@ -1352,26 +1342,28 @@ html[data-pinned-hover-driver="local"][data-pinned-hover-mode="hide"][data-pinne
   border: none;
   border-radius: 8px;
   cursor: pointer;
-  transition-property: color, background-color, opacity;
+  transition-property: color, background-color;
   transition-duration: 240ms;
   transition-timing-function: var(--motion);
 }
 
 /* 横条只有 28px 高，将焦点描边收在按钮内。 */
-.strip-button--expand:focus-visible { outline-offset: -3px; }
+.strip-button:focus-visible { outline-offset: -3px; }
 
-/* 展开入口自己不占格：铺满状态灯的槽，静止态透明。 */
 .strip-button--menu {
-  position: absolute;
-  inset: 0;
-  width: auto;
-  height: auto;
-  opacity: 0;
+  position: relative;
+  width: 30px;
 }
 
-.strip-shell:hover .strip-button--menu,
-.strip-controls--open .strip-button--menu,
-.strip-button--menu:focus-visible { opacity: 1; }
+.strip-button--menu .status-dot {
+  position: absolute;
+  right: 4px;
+  bottom: 3px;
+  width: 5px;
+  height: 5px;
+  box-shadow: none;
+  pointer-events: none;
+}
 
 .strip-button:hover {
   color: #1f2124;

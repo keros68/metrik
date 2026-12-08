@@ -103,21 +103,19 @@ function viewportCorrectedPhysicalSize({
 }
 
 function horizontalStripTargetWidth({
-  cellCount,
-  cellWidth,
+  contentWidth,
   controlsWidth,
   paddingLeft,
   paddingRight,
   gap,
   roundingAllowance = 1,
 }) {
-  const cells = Math.max(1, Math.round(cellCount || 0));
   return (
-    cells * cellWidth +
+    contentWidth +
     controlsWidth +
     paddingLeft +
     paddingRight +
-    cells * gap +
+    gap +
     roundingAllowance
   );
 }

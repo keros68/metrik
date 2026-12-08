@@ -102,28 +102,26 @@ test("fully off-screen remembered positions do not select a monitor", () => {
   assert.equal(selected, null);
 });
 
-test("horizontal strip width includes every outer flex gap", () => {
+test("horizontal strip width adds the shell spacing to measured cell or empty-state content", () => {
   assert.equal(
     horizontalStripTargetWidth({
-      cellCount: 2,
-      cellWidth: 68,
+      contentWidth: 139,
       controlsWidth: 146,
       paddingLeft: 6,
-      paddingRight: 5,
+      paddingRight: 8,
       gap: 4,
     }),
-    302,
+    304,
   );
   assert.equal(
     horizontalStripTargetWidth({
-      cellCount: 0,
-      cellWidth: 68,
+      contentWidth: 96,
       controlsWidth: 146,
       paddingLeft: 6,
-      paddingRight: 5,
+      paddingRight: 8,
       gap: 4,
     }),
-    230,
+    261,
   );
 });
 
