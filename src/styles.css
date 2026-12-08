@@ -310,7 +310,7 @@ button:focus-visible {
   display: inline-flex;
   min-height: 34px;
   align-items: center;
-  gap: 10px;
+  gap: 7px;
   color: #202124;
   font-size: 17px;
   font-weight: 560;
@@ -675,6 +675,8 @@ button:focus-visible {
   gap: 8px;
 }
 
+.widget-shell:has(.floating-resize-handle--card) .widget-footer { padding-inline-end: 6px; }
+
 .widget-source,
 .widget-expand {
   display: inline-flex;
@@ -716,8 +718,9 @@ button:focus-visible {
 .widget-expand {
   flex: 0 0 auto;
   justify-content: center;
-  gap: 6px;
-  padding: 0 12px;
+  gap: 5px;
+  margin-inline: 0 4px;
+  padding: 0 8px;
   color: #fff;
   background: #242529;
   border-radius: 999px;
@@ -725,7 +728,7 @@ button:focus-visible {
 }
 
 .widget-expand:hover { background: #111214; }
-.widget-expand span { font-size: 10px; font-weight: 520; }
+.widget-expand span { font-size: 11px; font-weight: 520; white-space: nowrap; }
 
 /* 手动强制刷新：加载期间禁用并让图标旋转，复用 loading 状态。 */
 .widget-refresh {
@@ -1324,9 +1327,7 @@ html[data-pinned-hover-driver="local"][data-pinned-hover-mode="hide"][data-pinne
   margin: 0;
 }
 
-/* 固定 / 横竖切换 / 还原 / 完整视图不再常驻——四个 26px 的槽在竖条上要吃掉
-   130px，比三个格子还高。它们由 … 就地展开，收起态则完全不占位：… 绝对
-   定位压在状态灯那个槽里，悬停或展开时与灯互换。 */
+/* … 与状态灯共用槽位，悬停或展开控制区时显示。 */
 .strip-control-slot--menu { position: relative; }
 
 /* 让位给 … 只能用 visibility：更新中的灯有一条跑在 opacity 上的呼吸动画，
@@ -1350,6 +1351,9 @@ html[data-pinned-hover-driver="local"][data-pinned-hover-mode="hide"][data-pinne
   transition-duration: 240ms;
   transition-timing-function: var(--motion);
 }
+
+/* 横条只有 28px 高，将焦点描边收在按钮内。 */
+.strip-button--expand:focus-visible { outline-offset: -3px; }
 
 /* 展开入口自己不占格：铺满状态灯的槽，静止态透明。 */
 .strip-button--menu {
