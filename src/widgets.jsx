@@ -75,12 +75,11 @@ import { PeriodControl, PERIODS, sourceStatusCopy } from "./viewParts.jsx";
 // 内容测量观察器按真实渲染结果收敛——不同字体/DPI/缩放比例、有无更新点
 // 都不会再裁掉内容（曾因常量与 CSS 脱钩裁掉竖条最后一个按钮）。
 const STRIP_CELL_WIDTH = 54;
-// 收起态的控件区预留主面板和状态灯 / 菜单各一个 26px 槽，槽间距 4px。
-const STRIP_CHROME_WIDTH = 70;
+// 收起态预留菜单入口、分隔间距和外壳边距。
+const STRIP_CHROME_WIDTH = 54;
 // 条高的下限是 26px 的控件槽，不是格子内容（图标 16 + 上下 padding = 24）。
 const STRIP_BAR_HEIGHT = 28;
-// 竖条宽度由 26px 控件槽 + 外壳 padding 定死下限（32px）；42 留 10px 呼吸，
-// 再宽图标和百分比周围就空得发肥。
+// 竖条宽度容纳 30px 的菜单入口，左右留出间距。
 const STRIP_VERTICAL_WIDTH = 42;
 const STRIP_DETAIL_WINDOW_WIDTH = 312;
 const STRIP_DETAIL_CARD_MARGIN = 12;
@@ -91,7 +90,7 @@ const STRIP_VCELL_HEIGHT = 46;
 // 横条宽度的收缩迟滞。一格 54px，所以 6px 远低于「真的少了一个 Agent」，
 // 又高于 DPI/zoom 取整带来的亚像素噪声。
 const STRIP_WIDTH_SHRINK_SLACK = 6;
-const STRIP_VCHROME_HEIGHT = 70;
+const STRIP_VCHROME_HEIGHT = 49;
 
 export function stripWindowSize(orientation, count) {
   const cells = Math.max(1, count);
@@ -120,18 +119,18 @@ function measureStripVerticalContent(shell) {
   );
 }
 
-/// 横条按配额格的设计宽度计算。空状态文案和控件区使用实际宽度，
-/// 让不同语言、更新提示点和展开菜单的内容完整留在窗口内。
+/// 横条按内容自然宽度收拢，保留额度格之间的实际间距。
 function measureStripHorizontalTarget(shell) {
   const controls = shell.querySelector(".strip-controls");
-  if (!controls) return null;
+  const cells = shell.querySelectorAll(".strip-cell, .strip-empty");
+  if (!controls || !cells.length) return null;
   const style = window.getComputedStyle(shell);
-  const emptyWidth = shell.querySelector(".strip-empty")?.getBoundingClientRect().width ?? 0;
+  const first = cells[0].getBoundingClientRect();
+  const last = cells[cells.length - 1].getBoundingClientRect();
   const controlsWidth = controls.getBoundingClientRect().width
     + parseFloat(window.getComputedStyle(controls).marginLeft);
   return horizontalStripTargetWidth({
-    cellCount: shell.querySelectorAll(".strip-cell").length,
-    cellWidth: Math.max(STRIP_CELL_WIDTH, emptyWidth),
+    contentWidth: last.right - first.left,
     controlsWidth,
     paddingLeft: parseFloat(style.paddingLeft),
     paddingRight: parseFloat(style.paddingRight),
@@ -520,6 +519,15 @@ export function StripBar({
   // 控制菜单与详情卡不能共用同一次临时扩窗：菜单需要按真实条身高度扩展，
   // 固定/切形态按钮也必须落在原生窗口的有效命中区内。
   const [controlsOpen, setControlsOpen] = useState(false);
+  const controlsAvailable = !(pinned && IS_LINUX);
+  const controlsLabel = controlsOpen ? t("收起控制按钮") : t("展开控制按钮");
+  const stripStatus = statusDotTitle(loading, snapshot.loadError);
+  const statusDot = (
+    <i
+      className={`status-dot ${loading ? "status-dot--loading" : ""} ${snapshot.loadError ? "status-dot--error" : ""}`}
+      aria-hidden="true"
+    />
+  );
   const [detailLayout, setDetailLayout] = useState({
     side: IS_LINUX ? "left" : "right",
     railOffsetY: 0,
@@ -536,7 +544,7 @@ export function StripBar({
     window.clearTimeout(hoverOpenTimerRef.current);
     hoverOpenTimerRef.current = null;
   }, []);
-  // 固定和换向按钮从状态灯位的 … 就地展开，指针离开时收起。
+  // 菜单就地展开，指针离开时收起。
   const closeStripControls = useCallback(() => {
     cancelHoverOpen();
     setHoveredDetail(null);
@@ -737,7 +745,7 @@ export function StripBar({
       if (isVertical) {
         const targetHeight = measureStripVerticalContent(shell);
         if (!targetHeight) return;
-        // 交叉轴是设计常量：竖条恒为 52 宽（方向切换后窗口可能还停在横条宽度）。
+        // 竖条宽度固定，方向切换后继续纠正尚未收拢的窗口。
         if (
           Math.abs(targetHeight - shell.clientHeight) <= 1
           && Math.abs(shell.clientWidth - STRIP_VERTICAL_WIDTH) <= 1
@@ -751,7 +759,7 @@ export function StripBar({
       }
       const targetWidth = measureStripHorizontalTarget(shell);
       if (!targetWidth) return;
-      // 交叉轴是设计常量：横条恒为 40 高。
+      // 横条高度固定。
       // 宽度方向做不对称迟滞：变宽立即跟进（否则格子被压到内容以下，图标和
       // 百分比会叠在一起），变窄要超过一格的余量才动。测量噪声只会让目标略微
       // 变小，对称的 1px 阈值会让它和调窗形成震荡（双屏用户实拍到持续闪烁）。
@@ -960,7 +968,7 @@ export function StripBar({
         </span>
       )}
       <div
-        className={`strip-controls ${controlsOpen && !(pinned && IS_LINUX) ? "strip-controls--open" : ""}`}
+        className="strip-controls"
         onPointerEnter={() => {
           cancelHoverOpen();
           setHoveredDetail(null);
@@ -977,42 +985,35 @@ export function StripBar({
             />
           </span>
         )}
-        {!(pinned && IS_LINUX) && (
+        {controlsAvailable ? (
           <button
             type="button"
-            className="strip-button strip-button--expand"
-            onClick={onOpenMainPanel}
-            aria-label={t("打开主面板")}
-            title={t("打开主面板")}
+            className={`strip-button strip-button--menu ${controlsOpen ? "strip-button--active" : ""}`}
+            onClick={toggleControls}
+            aria-label={controlsLabel}
+            aria-expanded={controlsOpen}
+            title={`${controlsLabel}\n${stripStatus}`}
           >
-            <ArrowsOutSimple size={15} weight={buttonWeight} aria-hidden="true" />
+            <DotsThree size={16} weight={buttonWeight} aria-hidden="true" />
+            {statusDot}
           </button>
+        ) : (
+          <span className="strip-control-slot" title={stripStatus}>{statusDot}</span>
         )}
-        {/* 状态灯与展开入口共用一个 26px 槽：… 绝对定位压在灯上，
-            悬停或展开时互换，收起态因此一个像素都不多占。 */}
-        <span
-          className="strip-control-slot strip-control-slot--menu"
-          title={statusDotTitle(loading, snapshot.loadError)}
-        >
-          <i
-            className={`status-dot ${loading ? "status-dot--loading" : ""} ${snapshot.loadError ? "status-dot--error" : ""}`}
-            aria-hidden="true"
-          />
-          {!(pinned && IS_LINUX) && (
+        {controlsOpen && controlsAvailable && (
+          <>
             <button
               type="button"
-              className={`strip-button strip-button--menu ${controlsOpen ? "strip-button--active" : ""}`}
-              onClick={toggleControls}
-              aria-label={controlsOpen ? t("收起控制按钮") : t("展开控制按钮")}
-              aria-expanded={controlsOpen}
-              title={controlsOpen ? t("收起控制按钮") : t("展开控制按钮")}
+              className="strip-button strip-button--expand"
+              onClick={() => {
+                closeStripControls();
+                onOpenMainPanel();
+              }}
+              aria-label={t("打开主面板")}
+              title={t("打开主面板")}
             >
-              <DotsThree size={16} weight={buttonWeight} aria-hidden="true" />
+              <ArrowsOutSimple size={15} weight={buttonWeight} aria-hidden="true" />
             </button>
-          )}
-        </span>
-        {controlsOpen && !(pinned && IS_LINUX) && (
-          <>
             {!IS_MAC && (
               <button
                 type="button"

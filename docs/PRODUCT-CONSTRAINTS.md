@@ -192,10 +192,10 @@ change.
   should feel restrained and platform-native through typography, material
   depth, spacing, and motion without imitating Apple branding or proprietary
   screens.
-- The default desktop form is a compact approximately 380 × 440 widget. Full
-  analytics are one click away in an expanded view. The compact card opens the
-  main panel from its title bar. Horizontal and vertical quota strips place the
-  same shortcut beside their controls menu. Pinning is opt-in.
+- The default desktop form is a compact approximately 380 × 440 widget. The
+  title bar has a shortcut to the main panel. Both quota strip orientations
+  offer the shortcut inside their controls menu, whose entry is visible when
+  the strip is interactive. Pinning is opt-in.
 - Platform-specific forms use Tauri's compile-time platform signal. A release
   must test that the native signal overrides a conflicting WebView user agent.
 
