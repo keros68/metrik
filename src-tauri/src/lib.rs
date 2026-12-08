@@ -11,6 +11,8 @@ mod domain;
 mod engine;
 mod i18n;
 mod local_file;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod native_smoke;
 #[cfg(target_os = "macos")]
 mod macos;
 mod pi_providers;
@@ -3089,6 +3091,8 @@ pub fn run() {
             });
             #[cfg(windows)]
             app.manage(strip_detail::StripDetailState::default());
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            native_smoke::start(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
