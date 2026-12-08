@@ -30,7 +30,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            libxdo-dev libssl-dev dbus-x11 weston
+            libxdo-dev libssl-dev dbus-x11 weston xvfb xauth
       - run: npm ci
       - run: npx tauri build --debug --no-bundle
       - if: runner.os == 'macOS'
@@ -41,8 +41,9 @@ jobs:
           export WAYLAND_DISPLAY=metrik-smoke
           export GDK_BACKEND=wayland
           export WEBKIT_DISABLE_DMABUF_RENDERER=1
-          dbus-run-session -- bash -euo pipefail -c '
-            weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --width=1280 --height=900 --idle-time=0 > /tmp/metrik-weston.log 2>&1 &
+          export LIBGL_ALWAYS_SOFTWARE=1
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24' bash -euo pipefail -c '
+            weston --backend=x11-backend.so --socket="$WAYLAND_DISPLAY" --width=1280 --height=900 --idle-time=0 > /tmp/metrik-weston.log 2>&1 &
             for attempt in $(seq 1 100); do
               test ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" || break
               sleep .1

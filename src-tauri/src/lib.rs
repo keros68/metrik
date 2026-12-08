@@ -3146,6 +3146,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            native_smoke::native_smoke_report,
             usage_snapshot,
             response_speed_status,
             set_response_speed_collection,

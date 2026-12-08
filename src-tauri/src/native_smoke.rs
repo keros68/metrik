@@ -4,6 +4,11 @@ use std::{
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
 
+#[tauri::command]
+pub fn native_smoke_report(message: String) {
+    eprintln!("Native UI smoke: {message}");
+}
+
 fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(16);
     while Instant::now() < deadline {
@@ -28,13 +33,21 @@ fn click(window: &WebviewWindow, stage: &str, selector: &str) {
         (() => {{
           const stages = window.metrikSmokeStages ??= new Set();
           if (stages.has({stage})) return;
+          const diagnostics = window.metrikSmokeDiagnostics ??= {{}};
+          const log = (reason) => {{
+            if (diagnostics[{stage}] === reason) return;
+            diagnostics[{stage}] = reason;
+            const shell = document.querySelector('.strip-shell');
+            window.__TAURI_INTERNALS__.invoke('native_smoke_report', {{message: `${{{stage}}}: ${{reason}}; viewport ${{innerWidth}}x${{innerHeight}}; ${{shell?.className ?? ''}}`}});
+          }};
           const button = document.querySelector({selector});
-          if (!button || button.disabled || button.closest('[inert]')) return;
+          if (!button || button.disabled || button.closest('[inert]')) return log('not available yet');
           const bounds = button.getBoundingClientRect();
-          if (bounds.left < 0 || bounds.top < 0 || bounds.right > innerWidth || bounds.bottom > innerHeight) return;
+          if (bounds.left < 0 || bounds.top < 0 || bounds.right > innerWidth || bounds.bottom > innerHeight) return log(`clipped at ${{JSON.stringify(bounds)}}`);
           const center = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2);
-          if (!button.contains(center)) return;
+          if (!button.contains(center)) return log(`covered by ${{center?.outerHTML?.slice(0, 100)}}`);
           stages.add({stage});
+          log('clicked');
           button.click();
         }})();
     "#
