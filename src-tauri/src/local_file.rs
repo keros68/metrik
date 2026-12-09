@@ -393,16 +393,23 @@ mod tests {
                 redirection_trust_enforced(),
                 "RedirectionGuard must be reported as enforced"
             );
-            let raw_err =
-                fs::read_to_string(junction.join("antigravity-cli").join("settings.json"))
-                    .expect_err("raw read through junction should fail under RedirectionGuard");
+        }
+        // Elevated Windows runners create trusted junctions, even when this policy is on.
+        let raw_settings =
+            fs::read_to_string(junction.join("antigravity-cli").join("settings.json"));
+        let blocked = if let Err(raw_err) = raw_settings {
+            assert!(enforced);
             assert_eq!(
                 raw_err.raw_os_error(),
                 Some(ERROR_UNTRUSTED_MOUNT_POINT),
                 "expected ERROR_UNTRUSTED_MOUNT_POINT (448), got {raw_err:?}"
             );
             println!("Raw filesystem read rejected with Windows error 448");
-        }
+            true
+        } else {
+            println!("Windows accepted the junction created by this runner");
+            false
+        };
 
         let codex = CodexAdapter::with_roots(vec![junction.clone()]);
         let claude = ClaudeAdapter::with_roots(vec![junction.clone()]);
@@ -462,10 +469,8 @@ mod tests {
                 .join("conversations")
                 .join("missing.db")
         ));
-        if enforced {
-            // Cleanup stays subject to Windows path checks even when reads succeeded.
-            hook.uninstall().unwrap();
-            assert!(hook.quota_snapshot().unwrap().is_some());
-        }
+        // Cleanup stays subject to Windows path checks even when reads succeeded.
+        hook.uninstall().unwrap();
+        assert_eq!(hook.quota_snapshot().unwrap().is_some(), blocked);
     }
 }
