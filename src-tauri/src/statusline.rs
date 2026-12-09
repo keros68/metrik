@@ -175,13 +175,16 @@ impl Installer {
     }
 
     fn write_settings(&self, settings: &Value) -> Result<()> {
-        let io_dir = crate::local_file::resolve_accessible_path(&self.dir);
-        std::fs::create_dir_all(io_dir.as_ref())?;
+        std::fs::create_dir_all(&self.dir)?;
         // 写到符号链接的目标上：dotfiles 仓库管理的 settings.json 不能被换成普通文件。
         let settings_path = self.settings_path();
-        let io_settings = crate::local_file::resolve_accessible_path(&settings_path);
-        let path = std::fs::canonicalize(io_settings.as_ref())
-            .unwrap_or_else(|_| io_settings.into_owned());
+        let path = match std::fs::canonicalize(&settings_path) {
+            Ok(path) => path,
+            Err(error) if crate::local_file::is_untrusted_mount_point(&error) => {
+                return Err(error.into())
+            }
+            Err(_) => settings_path,
+        };
         let label = self.host.settings_label;
         write_atomically(&path, serde_json::to_string_pretty(settings)?.as_bytes())
             .with_context(|| tr!("无法更新 {label}", "Couldn't update {label}"))
@@ -259,7 +262,7 @@ impl Installer {
 
     pub fn install(&self) -> Result<HookStatus> {
         let mut settings = self.read_settings()?;
-        crate::local_file::create_dir_all(&self.dir)?;
+        std::fs::create_dir_all(&self.dir)?;
 
         // 已有他人 statusLine：备份原设置并串联其 command；重装时沿用已备份的命令。
         let mut delegate = String::new();
@@ -280,16 +283,13 @@ impl Installer {
                     "{host} already has a statusLine that can't be chained (no command field). Not installed, to avoid overwriting it."
                 ));
             };
-            let backup_bytes = serde_json::to_string_pretty(&existing)?;
-            crate::local_file::fallback_on_untrusted_mount(&self.backup_path(), |path| {
-                std::fs::write(path, &backup_bytes)
-            })
-            .with_context(|| {
-                tr!(
-                    "无法备份原有 statusLine 设置",
-                    "Couldn't back up the existing statusLine setting"
-                )
-            })?;
+            std::fs::write(self.backup_path(), serde_json::to_string_pretty(&existing)?)
+                .with_context(|| {
+                    tr!(
+                        "无法备份原有 statusLine 设置",
+                        "Couldn't back up the existing statusLine setting"
+                    )
+                })?;
             delegate = command;
         }
 
@@ -308,7 +308,7 @@ impl Installer {
         self.write_settings(&settings)?;
         // 原生入口不再需要委托脚本：删掉升级前留下的旧脚本。
         if let Some(path) = self.legacy_script_path() {
-            let _ = crate::local_file::remove_file(&path);
+            let _ = std::fs::remove_file(path);
         }
         self.status()
     }
@@ -369,11 +369,11 @@ impl Installer {
             self.write_settings(&settings)?;
         }
         if let Some(path) = self.legacy_script_path() {
-            let _ = crate::local_file::remove_file(&path);
+            let _ = std::fs::remove_file(path);
         }
-        let _ = crate::local_file::remove_file(&self.metadata_path());
-        let _ = crate::local_file::remove_file(&self.quota_path());
-        let _ = crate::local_file::remove_file(&self.backup_path());
+        let _ = std::fs::remove_file(self.metadata_path());
+        let _ = std::fs::remove_file(self.quota_path());
+        let _ = std::fs::remove_file(self.backup_path());
         self.status()
     }
 }
@@ -795,17 +795,15 @@ fn read_optional_json<T: serde::de::DeserializeOwned>(
 /// 先写同目录的 `<文件名>.tmp-<pid>` 再改名，读者永远看不到半个文件。
 /// 被终止的调用留下的暂存文件由 `sweep_stale_files` 按这个前缀清理。
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    crate::local_file::fallback_on_untrusted_mount(path, |resolved| {
-        let mut staged = resolved.as_os_str().to_owned();
-        staged.push(format!(".tmp-{}", std::process::id()));
-        let staged = PathBuf::from(staged);
-        std::fs::write(&staged, bytes)?;
-        let installed = std::fs::rename(&staged, resolved);
-        if installed.is_err() {
-            let _ = std::fs::remove_file(&staged);
-        }
-        installed
-    })
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(format!(".tmp-{}", std::process::id()));
+    let staged = PathBuf::from(staged);
+    std::fs::write(&staged, bytes)?;
+    let installed = std::fs::rename(&staged, path);
+    if installed.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    installed
 }
 
 /// 应用被移动/重装后绝对路径会变：命令仍以钩子旗标结尾且第一个 token 的
@@ -827,7 +825,7 @@ pub(crate) fn sweep_stale_files(
     prefix: &str,
     stale_before: std::time::SystemTime,
 ) {
-    let Ok(entries) = crate::local_file::read_dir(directory) else {
+    let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {

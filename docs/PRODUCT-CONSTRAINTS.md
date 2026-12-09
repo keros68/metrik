@@ -204,6 +204,10 @@ change.
 
 ### Windows
 
+- In-app updates use the NSIS installer for existing NSIS installations.
+  The update manifest exposes only the format-specific Windows NSIS target.
+  MSI installations are serviced through separate, manual installations.
+
 - Compact transparency comes from the window's creation-time per-pixel alpha, so
   the real desktop, its icons, and any window behind Metrik show through. Do not
   simulate glass by lowering only Metrik's own background opacity, and do not

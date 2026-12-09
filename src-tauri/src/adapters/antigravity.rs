@@ -36,7 +36,7 @@
 use super::{AgentAdapter, ParsedScan, ScanDiagnostics, SourceCandidate};
 use crate::domain::{stable_hash, ParsedSource, TokenVector, UsageEvent};
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -189,7 +189,7 @@ impl AntigravityAdapter {
         let mut wal = database.as_os_str().to_os_string();
         wal.push("-wal");
         for path in [database.to_path_buf(), PathBuf::from(wal)] {
-            let result = crate::local_file::fallback_on_untrusted_mount(&path, |resolved| {
+            let result = crate::local_file::read_with_junction_fallback(&path, |resolved| {
                 std::fs::metadata(resolved).and_then(|metadata| metadata.modified())
             });
             match result {
@@ -812,23 +812,6 @@ fn parse_local_database(
     parse_local_database_with_step_read(path, cutoff_ms, || {})
 }
 
-fn open_sqlite_readonly(path: &Path) -> rusqlite::Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let initial = crate::local_file::resolve_accessible_path(path);
-    match Connection::open_with_flags(initial.as_ref(), flags) {
-        Ok(connection) => Ok(connection),
-        Err(error) if matches!(initial, std::borrow::Cow::Borrowed(_)) => {
-            let resolved = crate::local_file::resolve_reparse_points(path);
-            if resolved != path {
-                Connection::open_with_flags(&resolved, flags)
-            } else {
-                Err(error)
-            }
-        }
-        Err(error) => Err(error),
-    }
-}
-
 // after_step_read 让 WAL 并发测试能在两次查询之间确定性地提交写入。
 fn parse_local_database_with_step_read(
     path: &Path,
@@ -840,8 +823,8 @@ fn parse_local_database_with_step_read(
         .and_then(|stem| stem.to_str())
         .unwrap_or_default()
         .to_owned();
-    let mut connection =
-        open_sqlite_readonly(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut connection = super::open_usage_database(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
     connection.pragma_update(None, "busy_timeout", 2_000_i64)?;
     // 两张表必须来自同一份快照：否则 WAL 写入可能让新生成找不到它的新 step。
     // 连接以 READ_ONLY 打开，DEFERRED 事务只固定读快照，不阻塞 WAL 写入者。
@@ -895,7 +878,7 @@ fn conversation_summaries_path(conversation_db: &Path) -> Option<PathBuf> {
 /// 这时先记为未归属；摘要库或 WAL 变化也会触发重扫，账本只回填空值。
 fn conversation_workspace(conversation_db: &Path, cascade_id: &str) -> Option<String> {
     let summaries = conversation_summaries_path(conversation_db)?;
-    let connection = open_sqlite_readonly(&summaries).ok()?;
+    let connection = super::open_usage_database(&summaries).ok()?;
     connection
         .pragma_update(None, "busy_timeout", 2_000_i64)
         .ok()?;

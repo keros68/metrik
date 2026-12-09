@@ -159,3 +159,33 @@ jobs:
         run: |
           find src-tauri/target -path '*/release/bundle/deb/*.deb' | grep -q .
           find src-tauri/target -path '*/release/bundle/appimage/*.AppImage' | grep -q .
+
+  updater-manifest:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - name: Publish the NSIS-only Windows updater manifest to the draft
+        run: |
+          set -euo pipefail
+          gh release list --limit 30 --json tagName,isDraft |
+            jq -e --arg tag "$RELEASE_TAG" '[.[] | select(.tagName == $tag)] == [{tagName: $tag, isDraft: true}]'
+          gh release download "$RELEASE_TAG" --pattern latest.json --output generated.json
+          # Tauri falls back to the generic platform key if the installed format
+          # has no entry. Keep only the explicit NSIS target to prevent a format switch.
+          jq '.platforms |= with_entries(select(
+            (.key | startswith("windows-") | not) or .key == "windows-x86_64-nsis"
+          ))' generated.json > latest.json
+          jq -e --arg version "${RELEASE_TAG#v}" '
+            .version == $version and
+            (.platforms | keys == [
+              "darwin-aarch64", "darwin-aarch64-app", "darwin-x86_64",
+              "darwin-x86_64-app", "windows-x86_64-nsis"
+            ]) and
+            (.platforms["windows-x86_64-nsis"].url | endswith("_x64-setup.exe"))
+          ' latest.json
+          gh release upload "$RELEASE_TAG" latest.json --clobber

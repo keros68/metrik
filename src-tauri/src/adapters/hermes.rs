@@ -28,7 +28,6 @@
 use super::{AgentAdapter, ParsedScan, ScanDiagnostics, SourceCandidate};
 use crate::domain::{ParsedSource, TokenVector, UsageEvent};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags};
 use std::path::PathBuf;
 
 pub struct HermesAdapter {
@@ -59,11 +58,8 @@ impl AgentAdapter for HermesAdapter {
     }
 
     fn parse(&self, candidate: &SourceCandidate, cutoff_ms: i64) -> Result<ParsedScan> {
-        let connection = Connection::open_with_flags(
-            &candidate.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("failed to open {}", candidate.path.display()))?;
+        let connection = super::open_usage_database(&candidate.path)
+            .with_context(|| format!("failed to open {}", candidate.path.display()))?;
         connection.pragma_update(None, "busy_timeout", 2_000_i64)?;
 
         // last_seen 是秒（REAL），cutoff 是毫秒：换算后比较。
@@ -196,6 +192,7 @@ impl AgentAdapter for HermesAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use std::fs;
     use std::path::Path;
 

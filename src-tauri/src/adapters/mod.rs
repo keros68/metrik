@@ -49,7 +49,7 @@ pub use grokbot::{
 
 use crate::domain::{stable_hash, ParsedSource};
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::fs::File;
@@ -338,6 +338,15 @@ pub(super) fn non_empty(value: Option<String>) -> Option<String> {
 /// Metrik 自己每读一次库，下一轮快照就以为库变了，没变的库每轮都被重扫。
 /// 空的 `-wal` 不含任何帧；新数据要么写进非空的 `-wal`，要么经检查点写回
 /// 主库（主库 mtime 随之变化），两种都仍会被看到。
+/// Open a discovered SQLite source, preserving the original path as its ledger locator.
+fn open_usage_database(path: &Path) -> rusqlite::Result<Connection> {
+    let path = crate::local_file::resolve_accessible_path(path);
+    Connection::open_with_flags(
+        path.as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
 pub(super) fn sqlite_candidate(
     database: &Path,
     adapter_id: &str,

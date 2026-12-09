@@ -735,7 +735,7 @@ pub fn prune_missing_sources(
             should_prune(adapter)
                 && !locator.to_string_lossy().contains("://")
                 && matches!(
-                    crate::local_file::fallback_on_untrusted_mount(locator, |path| path
+                    crate::local_file::read_with_junction_fallback(locator, |path| path
                         .try_exists()),
                     Ok(false)
                 )

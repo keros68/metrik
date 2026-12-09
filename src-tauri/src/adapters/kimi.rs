@@ -177,7 +177,7 @@ impl KimiAdapter {
                     entry.workspaces.clear();
                     entry.workspaces_stamp = None;
                 }
-                Some(_) => match std::fs::read_to_string(&workspaces_path)
+                Some(_) => match crate::local_file::read_to_string(&workspaces_path)
                     .ok()
                     .and_then(|raw| serde_json::from_str::<KimiWorkspaces>(&raw).ok())
                 {
@@ -210,7 +210,7 @@ impl KimiAdapter {
                         entry.session_dirs.clear();
                         entry.session_index_stamp = None;
                     }
-                    Some(_) => match std::fs::read_to_string(&index_path) {
+                    Some(_) => match crate::local_file::read_to_string(&index_path) {
                         Ok(raw) if raw.trim().is_empty() && !entry.session_dirs.is_empty() => {
                             // 已有映射时读到空文件，通常是截断重写的中间态，保留旧映射等重试。
                             entry.session_index_stamp = None;
@@ -238,7 +238,7 @@ impl KimiAdapter {
 }
 
 fn file_stamp(path: &Path) -> Option<(i64, u64)> {
-    let meta = path.metadata().ok()?;
+    let meta = crate::local_file::metadata(path).ok()?;
     Some((file_mtime_ns(&meta), meta.len()))
 }
 

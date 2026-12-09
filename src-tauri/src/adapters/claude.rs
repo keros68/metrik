@@ -241,7 +241,7 @@ impl ClaudeAdapter {
     }
 
     #[cfg(test)]
-    fn with_roots(roots: Vec<PathBuf>) -> Self {
+    pub(crate) fn with_roots(roots: Vec<PathBuf>) -> Self {
         Self {
             roots,
             tail_min_bytes: TAIL_MIN_BYTES,
@@ -302,7 +302,7 @@ impl AgentAdapter for ClaudeAdapter {
     }
 
     fn parse(&self, candidate: &SourceCandidate, cutoff_ms: i64) -> Result<ParsedScan> {
-        let mut file = File::open(&candidate.path)
+        let mut file = crate::local_file::open_file(&candidate.path)
             .with_context(|| format!("failed to open {}", candidate.path.display()))?;
         let fallback_session = candidate
             .path

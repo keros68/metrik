@@ -66,7 +66,7 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 /// 逐段读取符号链接与 NTFS 目录联接（`FILE_FLAG_OPEN_REPARSE_POINT`），不触发内核遍历。
-/// 即使进程继承了 RedirectionGuard，也能得到可直接读写的真实物理目标路径。
+/// 物理路径仅用于读取本地数据。配置写入、替换和清理保留 Windows 的路径保护。
 #[cfg(windows)]
 pub(crate) fn resolve_reparse_points(path: &Path) -> PathBuf {
     use std::os::windows::fs::MetadataExt;
@@ -116,11 +116,6 @@ pub(crate) fn resolve_reparse_points(path: &Path) -> PathBuf {
     current_path
 }
 
-#[cfg(not(windows))]
-pub(crate) fn resolve_reparse_points(path: &Path) -> PathBuf {
-    path.to_path_buf()
-}
-
 /// 正常进程原样返回借用路径（零开销）；当 Windows 进程受 RedirectionGuard 限制时，
 /// 解析路径中的目录联接供实际 I/O 使用，调用方仍保留原逻辑路径作为账本定位符。
 pub(crate) fn resolve_accessible_path(path: &Path) -> Cow<'_, Path> {
@@ -134,52 +129,43 @@ pub(crate) fn resolve_accessible_path(path: &Path) -> Cow<'_, Path> {
     Cow::Borrowed(path)
 }
 
-/// 执行文件系统操作；若受 RedirectionGuard 影响或命中 `ERROR_UNTRUSTED_MOUNT_POINT (448)`，
-/// 解析目录联接后重试一次。
-pub(crate) fn fallback_on_untrusted_mount<T>(
+/// 读取本地数据时，遇到 `ERROR_UNTRUSTED_MOUNT_POINT (448)` 才解析目录联接重试。
+pub(crate) fn read_with_junction_fallback<T>(
     path: &Path,
-    mut op: impl FnMut(&Path) -> std::io::Result<T>,
+    op: impl Fn(&Path) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    let initial = resolve_accessible_path(path);
-    match op(initial.as_ref()) {
-        Err(error) if is_untrusted_mount_point(&error) && matches!(initial, Cow::Borrowed(_)) => {
-            let resolved = resolve_reparse_points(path);
-            if resolved != path {
-                op(&resolved)
-            } else {
-                Err(error)
-            }
+    let result = op(path);
+    #[cfg(windows)]
+    if result
+        .as_ref()
+        .is_err_and(|error| is_untrusted_mount_point(error))
+    {
+        let resolved = resolve_reparse_points(path);
+        if resolved != path {
+            return op(&resolved);
         }
-        other => other,
     }
+    result
 }
 
 pub(crate) fn path_exists(path: &Path) -> bool {
-    fallback_on_untrusted_mount(path, |resolved| resolved.try_exists()).unwrap_or(false)
+    read_with_junction_fallback(path, |resolved| resolved.try_exists()).unwrap_or(false)
 }
 
 pub(crate) fn read_to_string(path: &Path) -> std::io::Result<String> {
-    fallback_on_untrusted_mount(path, |resolved| fs::read_to_string(resolved))
+    read_with_junction_fallback(path, |resolved| fs::read_to_string(resolved))
 }
 
 pub(crate) fn read_dir(path: &Path) -> std::io::Result<fs::ReadDir> {
-    fallback_on_untrusted_mount(path, |resolved| fs::read_dir(resolved))
+    read_with_junction_fallback(path, |resolved| fs::read_dir(resolved))
 }
 
 pub(crate) fn metadata(path: &Path) -> std::io::Result<fs::Metadata> {
-    fallback_on_untrusted_mount(path, |resolved| fs::metadata(resolved))
-}
-
-pub(crate) fn create_dir_all(path: &Path) -> std::io::Result<()> {
-    fallback_on_untrusted_mount(path, |resolved| fs::create_dir_all(resolved))
-}
-
-pub(crate) fn remove_file(path: &Path) -> std::io::Result<()> {
-    fallback_on_untrusted_mount(path, |resolved| fs::remove_file(resolved))
+    read_with_junction_fallback(path, |resolved| fs::metadata(resolved))
 }
 
 pub(crate) fn open_file(path: &Path) -> std::io::Result<fs::File> {
-    fallback_on_untrusted_mount(path, |resolved| fs::File::open(resolved))
+    read_with_junction_fallback(path, |resolved| fs::File::open(resolved))
 }
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -270,7 +256,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn redirection_trust_child_reads_antigravity_through_junction() {
+    fn redirection_trust_child_reads_agent_usage_through_junction() {
         use std::process::Command;
 
         let root = tempfile::tempdir().unwrap();
@@ -279,6 +265,35 @@ mod tests {
         let conv_dir = target.join("antigravity").join("conversations");
         fs::create_dir_all(&cli_dir).unwrap();
         fs::create_dir_all(&conv_dir).unwrap();
+        fs::write(
+            target.join("rollout-codex.jsonl"),
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"test-codex"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-09-05T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"total_tokens":30}}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            target.join("claude.jsonl"),
+            r#"{"type":"assistant","timestamp":"2026-09-05T01:00:00Z","sessionId":"test-claude","message":{"id":"message-a","model":"claude-sonnet","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        )
+        .unwrap();
+        let zcode = rusqlite::Connection::open(target.join("zcode.sqlite")).unwrap();
+        zcode
+            .execute_batch(
+                "CREATE TABLE model_usage (
+                    id TEXT, session_id TEXT, model_id TEXT, started_at INTEGER,
+                    completed_at INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+                    reasoning_tokens INTEGER, cache_read_input_tokens INTEGER,
+                    cache_creation_input_tokens INTEGER
+                );
+                INSERT INTO model_usage VALUES ('usage', 'session', 'test-model', 1000,
+                    2000, 21, 9, 0, 0, 0);",
+            )
+            .unwrap();
+        drop(zcode);
 
         fs::write(cli_dir.join("settings.json"), r#"{"statusLine":{}}"#).unwrap();
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -344,12 +359,15 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        print!("{}", String::from_utf8_lossy(&output.stdout));
     }
 
     #[cfg(windows)]
     #[test]
     fn redirection_trust_child_worker() {
-        use crate::adapters::{AgentAdapter, AntigravityAdapter};
+        use crate::adapters::{
+            AgentAdapter, AntigravityAdapter, ClaudeAdapter, CodexAdapter, ZcodeAdapter,
+        };
         use crate::antigravity_hook::AntigravityHook;
         use crate::domain::AntigravityQuotaRefreshStatus;
         use crate::quota::refresh_antigravity_quota_from;
@@ -386,6 +404,25 @@ mod tests {
                 Some(ERROR_UNTRUSTED_MOUNT_POINT),
                 "expected ERROR_UNTRUSTED_MOUNT_POINT (448), got {raw_err:?}"
             );
+            println!("Raw filesystem read rejected with Windows error 448");
+        }
+
+        let codex = CodexAdapter::with_roots(vec![junction.clone()]);
+        let claude = ClaudeAdapter::with_roots(vec![junction.clone()]);
+        let zcode = ZcodeAdapter::with_database(junction.join("zcode.sqlite"));
+        for (adapter, filename, event_count) in [
+            (&codex as &dyn AgentAdapter, "rollout-codex.jsonl", 1),
+            (&claude as &dyn AgentAdapter, "claude.jsonl", 1),
+            (&zcode as &dyn AgentAdapter, "zcode.sqlite", 1),
+        ] {
+            let candidate = adapter
+                .discover(0)
+                .into_iter()
+                .find(|candidate| candidate.path.ends_with(filename))
+                .unwrap();
+            let parsed = adapter.parse(&candidate, 0).unwrap();
+            assert_eq!(parsed.source.locator, junction.join(filename));
+            assert_eq!(parsed.source.events.len(), event_count);
         }
 
         let hook = AntigravityHook::with_dir(junction.join("antigravity-cli"));
@@ -428,5 +465,10 @@ mod tests {
                 .join("conversations")
                 .join("missing.db")
         ));
+        if enforced {
+            // Cleanup stays subject to Windows path checks even when reads succeeded.
+            hook.uninstall().unwrap();
+            assert!(hook.quota_snapshot().unwrap().is_some());
+        }
     }
 }
