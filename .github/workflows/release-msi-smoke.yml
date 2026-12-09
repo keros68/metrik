@@ -2,7 +2,7 @@ name: Release MSI upgrade smoke
 
 on:
   push:
-    branches: [codex/metrik-v160-native-msi-smoke]
+    branches: [codex/metrik-v160-exact-msi-smoke]
     paths: [.github/workflows/release-msi-smoke.yml]
 
 permissions:
