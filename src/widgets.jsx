@@ -79,7 +79,7 @@ const STRIP_CELL_WIDTH = 54;
 const STRIP_CHROME_WIDTH = 54;
 // 条高的下限是 26px 的控件槽，不是格子内容（图标 16 + 上下 padding = 24）。
 const STRIP_BAR_HEIGHT = 28;
-// 竖条宽度容纳 30px 的菜单入口，左右留出间距。
+// 竖条宽度容纳 26px 控件和居中文字，左右留出间距。
 const STRIP_VERTICAL_WIDTH = 42;
 const STRIP_DETAIL_WINDOW_WIDTH = 312;
 const STRIP_DETAIL_CARD_MARGIN = 12;
@@ -90,7 +90,7 @@ const STRIP_VCELL_HEIGHT = 46;
 // 横条宽度的收缩迟滞。一格 54px，所以 6px 远低于「真的少了一个 Agent」，
 // 又高于 DPI/zoom 取整带来的亚像素噪声。
 const STRIP_WIDTH_SHRINK_SLACK = 6;
-const STRIP_VCHROME_HEIGHT = 49;
+const STRIP_VCHROME_HEIGHT = 59;
 
 export function stripWindowSize(orientation, count) {
   const cells = Math.max(1, count);
@@ -985,6 +985,9 @@ export function StripBar({
             />
           </span>
         )}
+        {controlsAvailable && (
+          <span className="strip-status" title={stripStatus}>{statusDot}</span>
+        )}
         {controlsAvailable ? (
           <button
             type="button"
@@ -995,7 +998,6 @@ export function StripBar({
             title={`${controlsLabel}\n${stripStatus}`}
           >
             <DotsThree size={16} weight={buttonWeight} aria-hidden="true" />
-            {statusDot}
           </button>
         ) : (
           <span className="strip-control-slot" title={stripStatus}>{statusDot}</span>
@@ -1004,15 +1006,16 @@ export function StripBar({
           <>
             <button
               type="button"
-              className="strip-button strip-button--expand"
+              className="strip-button"
               onClick={() => {
-                closeStripControls();
-                onOpenMainPanel();
+                // 换向后收起态的几何口径变了，预捕获的还原值作废，交给 fit 观察器。
+                cancelStripControlsExpand();
+                onToggleOrientation();
               }}
-              aria-label={t("打开主面板")}
-              title={t("打开主面板")}
+              aria-label={vertical ? t("切换为横条") : t("切换为竖条")}
+              title={vertical ? t("切换为横条") : t("切换为竖条")}
             >
-              <ArrowsOutSimple size={15} weight={buttonWeight} aria-hidden="true" />
+              <OrientationIcon size={15} weight={buttonWeight} aria-hidden="true" />
             </button>
             {!IS_MAC && (
               <button
@@ -1028,16 +1031,15 @@ export function StripBar({
             )}
             <button
               type="button"
-              className="strip-button"
+              className="strip-button strip-button--expand"
               onClick={() => {
-                // 换向后收起态的几何口径变了，预捕获的还原值作废，交给 fit 观察器。
-                cancelStripControlsExpand();
-                onToggleOrientation();
+                closeStripControls();
+                onOpenMainPanel();
               }}
-              aria-label={vertical ? t("切换为横条") : t("切换为竖条")}
-              title={vertical ? t("切换为横条") : t("切换为竖条")}
+              aria-label={t("打开主面板")}
+              title={t("打开主面板")}
             >
-              <OrientationIcon size={15} weight={buttonWeight} aria-hidden="true" />
+              <ArrowsOutSimple size={15} weight={buttonWeight} aria-hidden="true" />
             </button>
           </>
         )}

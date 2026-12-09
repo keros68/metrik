@@ -1323,6 +1323,17 @@ html[data-pinned-hover-driver="local"][data-pinned-hover-mode="hide"][data-pinne
   place-items: center;
 }
 
+.strip-status {
+  display: grid;
+  flex: none;
+  place-items: center;
+  padding: 0 2px;
+}
+
+.strip-shell--vertical .strip-status {
+  padding: 1px 0;
+}
+
 /* 基础 .status-dot 的 margin-top 是来源抽屉的对齐补偿，胶囊条里要归零，
    否则点相对按钮下坠 5px。 */
 .strip-shell .status-dot {
@@ -1350,19 +1361,10 @@ html[data-pinned-hover-driver="local"][data-pinned-hover-mode="hide"][data-pinne
 /* 横条只有 28px 高，将焦点描边收在按钮内。 */
 .strip-button:focus-visible { outline-offset: -3px; }
 
-.strip-button--menu {
-  position: relative;
-  width: 30px;
-}
-
-.strip-button--menu .status-dot {
-  position: absolute;
-  right: 4px;
-  bottom: 3px;
+.strip-status .status-dot {
   width: 5px;
   height: 5px;
   box-shadow: none;
-  pointer-events: none;
 }
 
 .strip-button:hover {

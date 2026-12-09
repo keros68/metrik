@@ -36,7 +36,7 @@
 use super::{AgentAdapter, ParsedScan, ScanDiagnostics, SourceCandidate};
 use crate::domain::{stable_hash, ParsedSource, TokenVector, UsageEvent};
 use anyhow::{anyhow, Context, Result};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -93,6 +93,7 @@ pub struct AntigravityAdapter {
     /// 桌面版、独立 IDE 和 CLI 各有自己的会话库和摘要库。
     conversation_dirs: Vec<PathBuf>,
     discovery_errors: Mutex<Vec<&'static str>>,
+    discovery_os_error: Mutex<Option<i32>>,
 }
 
 pub fn antigravity_data_dirs() -> Vec<PathBuf> {
@@ -113,13 +114,14 @@ impl AntigravityAdapter {
         Self::from_gemini_dir(&gemini)
     }
 
-    fn from_gemini_dir(gemini: &Path) -> Self {
+    pub(crate) fn from_gemini_dir(gemini: &Path) -> Self {
         Self {
             conversation_dirs: antigravity_data_dirs_in(gemini)
                 .into_iter()
                 .map(|dir| dir.join("conversations"))
                 .collect(),
             discovery_errors: Mutex::new(Vec::new()),
+            discovery_os_error: Mutex::new(None),
         }
     }
 
@@ -128,6 +130,7 @@ impl AntigravityAdapter {
         Self {
             conversation_dirs,
             discovery_errors: Mutex::new(Vec::new()),
+            discovery_os_error: Mutex::new(None),
         }
     }
 
@@ -136,25 +139,37 @@ impl AntigravityAdapter {
     fn local_databases(&self) -> Vec<PathBuf> {
         let mut databases = Vec::new();
         let mut errors = Vec::new();
+        let mut first_os_error = None;
         let mut readable_directory = false;
         for dir in &self.conversation_dirs {
-            match std::fs::read_dir(dir) {
+            match crate::local_file::read_dir(dir) {
                 Ok(entries) => {
                     readable_directory = true;
                     for entry in entries {
                         match entry {
                             Ok(entry) => {
-                                let path = entry.path();
+                                // 保持逻辑路径（如 `~/.gemini/...`），不随联接解析改变账本 locator。
+                                let path = dir.join(entry.file_name());
                                 if path.extension().and_then(|value| value.to_str()) == Some("db") {
                                     databases.push(path);
                                 }
                             }
-                            Err(error) => errors.push(discovery_error_code(error.kind())),
+                            Err(error) => {
+                                errors.push(discovery_error_code(&error));
+                                if first_os_error.is_none() {
+                                    first_os_error = error.raw_os_error();
+                                }
+                            }
                         }
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => errors.push(discovery_error_code(error.kind())),
+                Err(error) => {
+                    errors.push(discovery_error_code(&error));
+                    if first_os_error.is_none() {
+                        first_os_error = error.raw_os_error();
+                    }
+                }
             }
         }
         if !readable_directory && errors.is_empty() {
@@ -162,6 +177,9 @@ impl AntigravityAdapter {
         }
         if let Ok(mut stored) = self.discovery_errors.lock() {
             *stored = errors;
+        }
+        if let Ok(mut stored) = self.discovery_os_error.lock() {
+            *stored = first_os_error;
         }
         databases.sort();
         databases
@@ -171,13 +189,20 @@ impl AntigravityAdapter {
         let mut wal = database.as_os_str().to_os_string();
         wal.push("-wal");
         for path in [database.to_path_buf(), PathBuf::from(wal)] {
-            let result = std::fs::metadata(&path).and_then(|metadata| metadata.modified());
+            let result = crate::local_file::read_with_junction_fallback(&path, |resolved| {
+                std::fs::metadata(resolved).and_then(|metadata| metadata.modified())
+            });
             match result {
                 Ok(_) => {}
                 Err(error) if path != database && error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     if let Ok(mut errors) = self.discovery_errors.lock() {
-                        errors.push(discovery_error_code(error.kind()));
+                        errors.push(discovery_error_code(&error));
+                    }
+                    if let Ok(mut os_error) = self.discovery_os_error.lock() {
+                        if os_error.is_none() {
+                            *os_error = error.raw_os_error();
+                        }
                     }
                     return Vec::new();
                 }
@@ -259,6 +284,10 @@ impl AgentAdapter for AntigravityAdapter {
             .unwrap_or_else(|_| vec!["discovery_failed"])
     }
 
+    fn discovery_os_error(&self) -> Option<i32> {
+        self.discovery_os_error.lock().ok().and_then(|code| *code)
+    }
+
     fn coverage_gaps(&self) -> Vec<String> {
         self.discovery_errors()
             .into_iter()
@@ -266,6 +295,10 @@ impl AgentAdapter for AntigravityAdapter {
                 "source_missing" => crate::i18n::tr!(
                     "未找到 Antigravity 会话目录。",
                     "Antigravity conversation directories were not found."
+                ),
+                "untrusted_mount_point" => crate::i18n::tr!(
+                    "当前进程受 Windows 安装程序限制，无法访问目录联接中的 Antigravity 会话目录（错误 448），完整退出并重新打开 Metrik 可恢复。",
+                    "Windows Installer restrictions blocked traversing a directory junction to Antigravity conversation directories (error 448); fully quit and reopen Metrik to recover."
                 ),
                 "permission_denied" => crate::i18n::tr!(
                     "没有权限读取 Antigravity 会话目录。",
@@ -280,10 +313,13 @@ impl AgentAdapter for AntigravityAdapter {
     }
 }
 
-fn discovery_error_code(kind: std::io::ErrorKind) -> &'static str {
-    match kind {
-        std::io::ErrorKind::PermissionDenied => "permission_denied",
-        _ => "discovery_failed",
+fn discovery_error_code(error: &std::io::Error) -> &'static str {
+    if crate::local_file::is_untrusted_mount_point(error) {
+        "untrusted_mount_point"
+    } else if error.kind() == std::io::ErrorKind::PermissionDenied {
+        "permission_denied"
+    } else {
+        "discovery_failed"
     }
 }
 
@@ -299,7 +335,8 @@ fn local_conversation_candidate(database: &Path, cutoff_ms: i64) -> Vec<SourceCa
             for suffix in ["", "-wal"] {
                 let mut path = summaries.as_os_str().to_os_string();
                 path.push(suffix);
-                match std::fs::metadata(PathBuf::from(path)) {
+                let path = PathBuf::from(path);
+                match crate::local_file::metadata(&path) {
                     Ok(metadata) if suffix == "-wal" && metadata.len() == 0 => {
                         fingerprint.push_str("|-wal:missing");
                     }
@@ -786,11 +823,8 @@ fn parse_local_database_with_step_read(
         .and_then(|stem| stem.to_str())
         .unwrap_or_default()
         .to_owned();
-    let mut connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("failed to open {}", path.display()))?;
+    let mut connection = super::open_usage_database(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
     connection.pragma_update(None, "busy_timeout", 2_000_i64)?;
     // 两张表必须来自同一份快照：否则 WAL 写入可能让新生成找不到它的新 step。
     // 连接以 READ_ONLY 打开，DEFERRED 事务只固定读快照，不阻塞 WAL 写入者。
@@ -844,11 +878,7 @@ fn conversation_summaries_path(conversation_db: &Path) -> Option<PathBuf> {
 /// 这时先记为未归属；摘要库或 WAL 变化也会触发重扫，账本只回填空值。
 fn conversation_workspace(conversation_db: &Path, cascade_id: &str) -> Option<String> {
     let summaries = conversation_summaries_path(conversation_db)?;
-    let connection = Connection::open_with_flags(
-        summaries,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
+    let connection = super::open_usage_database(&summaries).ok()?;
     connection
         .pragma_update(None, "busy_timeout", 2_000_i64)
         .ok()?;

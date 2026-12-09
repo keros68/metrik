@@ -189,7 +189,7 @@ impl CodexAdapter {
     }
 
     #[cfg(test)]
-    fn with_roots(roots: Vec<PathBuf>) -> Self {
+    pub(crate) fn with_roots(roots: Vec<PathBuf>) -> Self {
         Self { roots }
     }
 }
@@ -268,7 +268,7 @@ impl CodexAdapter {
         } = match resumed {
             Some(state) => state,
             None => {
-                let file = File::open(&candidate.path)
+                let file = crate::local_file::open_file(&candidate.path)
                     .with_context(|| format!("failed to open {}", candidate.path.display()))?;
                 Checkpoint {
                     candidate: candidate.clone(),

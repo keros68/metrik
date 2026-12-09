@@ -265,7 +265,7 @@ fn antigravity_ledger_revision(connection: &Connection) -> Result<(Option<i64>, 
     )?)
 }
 
-fn refresh_antigravity_quota_from(
+pub(crate) fn refresh_antigravity_quota_from(
     database_path: &Path,
     enabled: bool,
     hook: &AntigravityHook,
@@ -278,6 +278,8 @@ fn refresh_antigravity_quota_from(
         imported_at_ms: None,
         status: Status::Paused,
         window_count: 0,
+        error: None,
+        os_error: None,
     };
     if let Ok(connection) = storage::open_database_read_only(database_path) {
         if let Ok((imported, count)) = antigravity_ledger_revision(&connection) {
@@ -303,8 +305,10 @@ fn refresh_antigravity_quota_from(
             report.status = Status::InvalidSnapshot;
             return report;
         }
-        Err(AntigravitySnapshotError::ReadFailed) => {
+        Err(AntigravitySnapshotError::ReadFailed { code, os_error }) => {
             report.status = Status::ReadFailed;
+            report.error = Some(code.into());
+            report.os_error = os_error;
             return report;
         }
     };

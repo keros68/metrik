@@ -1,7 +1,6 @@
 use super::{AgentAdapter, ParsedScan, ScanDiagnostics, SourceCandidate};
 use crate::domain::{ParsedSource, TokenVector, UsageEvent};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags};
 use std::path::PathBuf;
 
 /// ZCode（智谱 GLM coding plan 桌面端/CLI）把逐请求用量写进
@@ -20,7 +19,7 @@ impl ZcodeAdapter {
     }
 
     #[cfg(test)]
-    fn with_database(database: PathBuf) -> Self {
+    pub(crate) fn with_database(database: PathBuf) -> Self {
         Self { database }
     }
 }
@@ -35,11 +34,8 @@ impl AgentAdapter for ZcodeAdapter {
     }
 
     fn parse(&self, candidate: &SourceCandidate, cutoff_ms: i64) -> Result<ParsedScan> {
-        let connection = Connection::open_with_flags(
-            &candidate.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("failed to open {}", candidate.path.display()))?;
+        let connection = super::open_usage_database(&candidate.path)
+            .with_context(|| format!("failed to open {}", candidate.path.display()))?;
         connection.pragma_update(None, "busy_timeout", 2_000_i64)?;
         let session_directories = super::opencode_session_directories(&connection);
         // status 是计时的可选证据；旧库缺这一列时仍读取原有 token，计时留空。
@@ -154,6 +150,7 @@ impl AgentAdapter for ZcodeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use std::fs;
     use std::path::Path;
 

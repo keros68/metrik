@@ -734,7 +734,11 @@ pub fn prune_missing_sources(
         .filter(|(_, locator, adapter)| {
             should_prune(adapter)
                 && !locator.to_string_lossy().contains("://")
-                && matches!(locator.try_exists(), Ok(false))
+                && matches!(
+                    crate::local_file::read_with_junction_fallback(locator, |path| path
+                        .try_exists()),
+                    Ok(false)
+                )
         })
         .map(|(source_seq, _, _)| source_seq)
         .collect();

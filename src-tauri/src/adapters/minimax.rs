@@ -1,7 +1,7 @@
 use super::{AgentAdapter, ParsedScan, ScanDiagnostics, SourceCandidate};
 use crate::domain::{ParsedSource, TokenVector, UsageEvent};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -81,11 +81,8 @@ impl AgentAdapter for MinimaxAdapter {
     }
 
     fn parse(&self, candidate: &SourceCandidate, cutoff_ms: i64) -> Result<ParsedScan> {
-        let connection = Connection::open_with_flags(
-            &candidate.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("failed to open {}", candidate.path.display()))?;
+        let connection = super::open_usage_database(&candidate.path)
+            .with_context(|| format!("failed to open {}", candidate.path.display()))?;
         connection.pragma_update(None, "busy_timeout", 2_000_i64)?;
         let workspaces = session_workspaces(&connection);
 

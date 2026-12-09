@@ -30,7 +30,6 @@ use crate::domain::{ParsedSource, TokenVector, UsageEvent};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
@@ -146,7 +145,7 @@ impl AgentAdapter for PiAdapter {
     }
 
     fn parse(&self, candidate: &SourceCandidate, cutoff_ms: i64) -> Result<ParsedScan> {
-        let file = File::open(&candidate.path)
+        let file = crate::local_file::open_file(&candidate.path)
             .with_context(|| format!("failed to open {}", candidate.path.display()))?;
         let reader = BufReader::with_capacity(256 * 1024, file);
 
@@ -439,6 +438,7 @@ fn fallback_identity(entry_id: &Option<String>, timestamp: Option<i64>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
     use std::path::Path;
 

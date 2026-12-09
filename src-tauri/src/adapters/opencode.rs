@@ -133,7 +133,7 @@ impl OpencodeAdapter {
         let Some(data_dir) = &self.data_dir else {
             return Vec::new();
         };
-        let Ok(entries) = std::fs::read_dir(data_dir) else {
+        let Ok(entries) = crate::local_file::read_dir(data_dir) else {
             return Vec::new();
         };
         let mut paths: Vec<PathBuf> = entries
@@ -151,7 +151,7 @@ impl OpencodeAdapter {
                     .map(|name| name.starts_with("opencode") && name.ends_with(".db"))
                     .unwrap_or(false)
             })
-            .map(|entry| entry.path())
+            .map(|entry| data_dir.join(entry.file_name()))
             .collect();
         paths.sort();
         paths
@@ -182,7 +182,7 @@ impl AgentAdapter for OpencodeAdapter {
         if candidate.path.extension().and_then(|value| value.to_str()) == Some("db") {
             return self.parse_sqlite(candidate, cutoff_ms);
         }
-        let raw = std::fs::read_to_string(&candidate.path)
+        let raw = crate::local_file::read_to_string(&candidate.path)
             .with_context(|| format!("failed to read {}", candidate.path.display()))?;
         let mut diagnostics = ScanDiagnostics::default();
         let mut events = Vec::new();
@@ -216,11 +216,8 @@ impl AgentAdapter for OpencodeAdapter {
 
 impl OpencodeAdapter {
     fn parse_sqlite(&self, candidate: &SourceCandidate, cutoff_ms: i64) -> Result<ParsedScan> {
-        let connection = rusqlite::Connection::open_with_flags(
-            &candidate.path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .with_context(|| format!("failed to open {}", candidate.path.display()))?;
+        let connection = super::open_usage_database(&candidate.path)
+            .with_context(|| format!("failed to open {}", candidate.path.display()))?;
         let _ = connection.busy_timeout(Duration::from_millis(500));
         let transaction = connection.unchecked_transaction()?;
         let (v1, v2): (bool, bool) = transaction.query_row(

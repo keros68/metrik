@@ -54,6 +54,7 @@ pub struct ScanReport {
     refreshed: HashMap<String, usize>,
     errors: HashMap<String, usize>,
     discovery_errors: HashMap<String, Vec<&'static str>>,
+    discovery_os_errors: HashMap<String, i32>,
     pending: HashMap<String, usize>,
     diagnostics: HashMap<String, AdapterDiagnostics>,
     /// adapter 自报的"存在但读不了"的存储形态（见 AgentAdapter::coverage_gaps）。
@@ -106,6 +107,7 @@ impl ScanReport {
                 .map(|code| (*code).into())
                 .or_else(|| (unreadable > 0).then(|| "database_read_failed".into()))
                 .or_else(|| (partial > 0).then(|| "database_partial".into())),
+            os_error: self.discovery_os_errors.get("antigravity").copied(),
         }
     }
 }
@@ -1043,6 +1045,11 @@ fn ingest_sources(
             report
                 .discovery_errors
                 .insert(adapter.id().into(), discovery_errors);
+        }
+        if let Some(os_error) = adapter.discovery_os_error() {
+            report
+                .discovery_os_errors
+                .insert(adapter.id().into(), os_error);
         }
         let gaps = adapter.coverage_gaps();
         if !gaps.is_empty() {

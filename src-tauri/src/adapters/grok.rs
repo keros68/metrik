@@ -299,7 +299,7 @@ struct PendingUsage {
 
 fn load_summary(session_dir: Option<&Path>) -> Option<SummaryFile> {
     let path = session_dir?.join("summary.json");
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = crate::local_file::read_to_string(&path).ok()?;
     serde_json::from_str(&text).ok()
 }
 

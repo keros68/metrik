@@ -159,7 +159,7 @@ impl Installer {
             return Some(metadata.delegate);
         }
         let script = self.host.legacy_script.as_ref()?;
-        let body = std::fs::read_to_string(self.dir.join(script.file)).ok()?;
+        let body = crate::local_file::read_to_string(&self.dir.join(script.file)).ok()?;
         (script.delegate)(&body)
     }
 
@@ -177,7 +177,14 @@ impl Installer {
     fn write_settings(&self, settings: &Value) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         // 写到符号链接的目标上：dotfiles 仓库管理的 settings.json 不能被换成普通文件。
-        let path = std::fs::canonicalize(self.settings_path()).unwrap_or(self.settings_path());
+        let settings_path = self.settings_path();
+        let path = match std::fs::canonicalize(&settings_path) {
+            Ok(path) => path,
+            Err(error) if crate::local_file::is_untrusted_mount_point(&error) => {
+                return Err(error.into())
+            }
+            Err(_) => settings_path,
+        };
         let label = self.host.settings_label;
         write_atomically(&path, serde_json::to_string_pretty(settings)?.as_bytes())
             .with_context(|| tr!("无法更新 {label}", "Couldn't update {label}"))
@@ -326,7 +333,9 @@ impl Installer {
         let expected_metadata = self.expected_metadata(delegate)?;
         if installed_command == self.hook_command()?
             && self.read_metadata().as_ref() == Some(&expected_metadata)
-            && !self.legacy_script_path().is_some_and(|path| path.exists())
+            && !self
+                .legacy_script_path()
+                .is_some_and(|path| crate::local_file::path_exists(&path))
         {
             return Ok(false);
         }
@@ -733,7 +742,7 @@ pub(crate) fn render(
 
 /// 读取钩子自己的 JSON 文件（额度快照、元数据、备份）；缺失或损坏返回 None。
 pub(crate) fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = crate::local_file::read_to_string(path).ok()?;
     serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
 }
 
@@ -743,9 +752,17 @@ fn read_optional_json<T: serde::de::DeserializeOwned>(
 ) -> Result<Option<T>> {
     use std::io::ErrorKind;
 
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match crate::local_file::read_to_string(path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if crate::local_file::is_untrusted_mount_point(&error) => {
+            return Err(error).with_context(|| {
+                tr!(
+                    "当前进程受 Windows 安装程序限制，无法访问目录联接中的 {label}（错误 448），完整退出并重新打开 Metrik 可恢复",
+                    "Windows Installer restrictions blocked traversing a directory junction to {label} (error 448); fully quit and reopen Metrik to recover"
+                )
+            });
+        }
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
             return Err(error)
                 .with_context(|| tr!("没有权限读取 {label}", "Permission denied reading {label}"));
@@ -755,7 +772,14 @@ fn read_optional_json<T: serde::de::DeserializeOwned>(
                 .with_context(|| tr!("{label} 不是有效 JSON", "{label} is not valid JSON"));
         }
         Err(error) => {
-            return Err(error).with_context(|| tr!("无法读取 {label}", "Couldn't read {label}"));
+            let code = error.raw_os_error();
+            return Err(error).with_context(|| match code {
+                Some(code) => tr!(
+                    "无法读取 {label}（错误 {code}）",
+                    "Couldn't read {label} (error {code})"
+                ),
+                None => tr!("无法读取 {label}", "Couldn't read {label}"),
+            });
         }
     };
     serde_json::from_str(raw.trim_start_matches('\u{feff}'))

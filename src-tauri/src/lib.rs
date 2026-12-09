@@ -516,6 +516,7 @@ fn read_refreshed_snapshot(
     snapshot.antigravity_refresh = Some(domain::AntigravityRefresh {
         quota: Some(quota),
         usage,
+        redirection_trust_enforced: local_file::redirection_trust_enforced(),
     });
     Ok(snapshot)
 }

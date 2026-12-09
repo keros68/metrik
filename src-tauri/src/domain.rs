@@ -446,6 +446,7 @@ pub struct UsageSnapshot {
 pub struct AntigravityRefresh {
     pub quota: Option<AntigravityQuotaRefresh>,
     pub usage: Option<AntigravityUsageScan>,
+    pub redirection_trust_enforced: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -456,6 +457,10 @@ pub struct AntigravityQuotaRefresh {
     pub imported_at_ms: Option<i64>,
     pub status: AntigravityQuotaRefreshStatus,
     pub window_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_error: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -482,6 +487,8 @@ pub struct AntigravityUsageScan {
     pub pending: usize,
     pub discovery_errors: usize,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_error: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

@@ -49,7 +49,7 @@ pub use grokbot::{
 
 use crate::domain::{stable_hash, ParsedSource};
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::fs::File;
@@ -159,6 +159,10 @@ pub trait AgentAdapter: Send + Sync {
     fn discovery_errors(&self) -> Vec<&'static str> {
         Vec::new()
     }
+    /// First raw OS error code observed during discovery, if any.
+    fn discovery_os_error(&self) -> Option<i32> {
+        None
+    }
 }
 
 pub fn discover_jsonl(roots: &[PathBuf], adapter_id: &str, cutoff_ms: i64) -> Vec<SourceCandidate> {
@@ -180,18 +184,22 @@ fn discover_files(
     wanted: impl Fn(&Path) -> bool,
 ) -> Vec<SourceCandidate> {
     let mut found = Vec::new();
-    for root in roots.iter().filter(|root| root.exists()) {
-        for entry in WalkDir::new(root)
+    for root in roots {
+        let io_root = crate::local_file::resolve_accessible_path(root);
+        if !io_root.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(io_root.as_ref())
             .follow_links(false)
             .into_iter()
             .filter_map(Result::ok)
             .filter(|entry| entry.file_type().is_file())
         {
-            let path = entry.into_path();
-            if !wanted(&path) {
+            let io_path = entry.into_path();
+            if !wanted(&io_path) {
                 continue;
             }
-            let Ok(metadata) = path.metadata() else {
+            let Ok(metadata) = io_path.metadata() else {
                 continue;
             };
             let Ok(modified) = metadata.modified() else {
@@ -204,6 +212,11 @@ fn discover_files(
             if mtime_ns / 1_000_000 < cutoff_ms {
                 continue;
             }
+            // 保持与未受限进程一致的逻辑路径，避免重启前后 locator 变化触发重扫。
+            let path = io_path
+                .strip_prefix(io_root.as_ref())
+                .map(|rel| root.join(rel))
+                .unwrap_or(io_path);
             let normalized = normalize_locator(&path);
             found.push(SourceCandidate {
                 source_id: stable_hash(&format!("{adapter_id}|{normalized}")),
@@ -247,8 +260,8 @@ pub(super) struct JsonlRecords<T> {
 
 impl<T> JsonlRecords<T> {
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let file =
-            File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        let file = crate::local_file::open_file(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
         Ok(Self {
             lines: BufReader::with_capacity(256 * 1024, file)
                 .lines()
@@ -325,12 +338,21 @@ pub(super) fn non_empty(value: Option<String>) -> Option<String> {
 /// Metrik 自己每读一次库，下一轮快照就以为库变了，没变的库每轮都被重扫。
 /// 空的 `-wal` 不含任何帧；新数据要么写进非空的 `-wal`，要么经检查点写回
 /// 主库（主库 mtime 随之变化），两种都仍会被看到。
+/// Open a discovered SQLite source, preserving the original path as its ledger locator.
+fn open_usage_database(path: &Path) -> rusqlite::Result<Connection> {
+    let path = crate::local_file::resolve_accessible_path(path);
+    Connection::open_with_flags(
+        path.as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+}
+
 pub(super) fn sqlite_candidate(
     database: &Path,
     adapter_id: &str,
     cutoff_ms: i64,
 ) -> Vec<SourceCandidate> {
-    let Ok(metadata) = database.metadata() else {
+    let Ok(metadata) = crate::local_file::metadata(database) else {
         return Vec::new();
     };
     let database_size = metadata.len();
@@ -338,7 +360,8 @@ pub(super) fn sqlite_candidate(
     let (mut wal_size, mut wal_mtime_ns) = (0, 0);
     let mut wal = database.as_os_str().to_os_string();
     wal.push("-wal");
-    if let Ok(wal_meta) = std::fs::metadata(PathBuf::from(wal)) {
+    let wal_path = PathBuf::from(wal);
+    if let Ok(wal_meta) = crate::local_file::metadata(&wal_path) {
         if wal_meta.len() > 0 {
             wal_size = wal_meta.len();
             wal_mtime_ns = file_mtime_ns(&wal_meta);
