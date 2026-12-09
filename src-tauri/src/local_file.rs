@@ -136,10 +136,7 @@ pub(crate) fn read_with_junction_fallback<T>(
 ) -> std::io::Result<T> {
     let result = op(path);
     #[cfg(windows)]
-    if result
-        .as_ref()
-        .is_err_and(|error| is_untrusted_mount_point(error))
-    {
+    if result.as_ref().is_err_and(is_untrusted_mount_point) {
         let resolved = resolve_reparse_points(path);
         if resolved != path {
             return op(&resolved);
