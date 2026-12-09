@@ -348,6 +348,7 @@ mod tests {
                 by_agent: Vec::new(),
             },
             indexing: IndexingView { pending: 0 },
+            antigravity_refresh: None,
         }
     }
 

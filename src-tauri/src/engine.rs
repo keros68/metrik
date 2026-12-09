@@ -48,10 +48,13 @@ const PARSE_BUDGET: StdDuration = StdDuration::from_millis(1500);
 
 #[derive(Default)]
 pub struct ScanReport {
+    checked_at_ms: i64,
     selection: CollectionSelection,
     discovered: HashMap<String, usize>,
     refreshed: HashMap<String, usize>,
     errors: HashMap<String, usize>,
+    discovery_errors: HashMap<String, Vec<&'static str>>,
+    pending: HashMap<String, usize>,
     diagnostics: HashMap<String, AdapterDiagnostics>,
     /// adapter 自报的"存在但读不了"的存储形态（见 AgentAdapter::coverage_gaps）。
     /// 非空 → 该 Agent 标"数据不完整"，原因原样展示。
@@ -62,8 +65,47 @@ pub struct ScanReport {
 impl ScanReport {
     pub fn for_selection(selection: &CollectionSelection) -> Self {
         Self {
+            checked_at_ms: Utc::now().timestamp_millis(),
             selection: selection.clone(),
             ..Self::default()
+        }
+    }
+
+    pub fn antigravity_usage(&self) -> crate::domain::AntigravityUsageScan {
+        use crate::domain::{AntigravityUsageScan, AntigravityUsageScanStatus};
+        let discovered = self.discovered.get("antigravity").copied().unwrap_or(0);
+        let pending = self.pending.get("antigravity").copied().unwrap_or(0);
+        let partial = self
+            .diagnostics
+            .get("antigravity")
+            .map_or(0, |diag| diag.partial_sources);
+        let unreadable = self.errors.get("antigravity").copied().unwrap_or(0);
+        let failed = unreadable + partial;
+        let read = discovered.saturating_sub(pending + failed);
+        let discovery_errors = self.discovery_errors.get("antigravity");
+        let discovery_count = discovery_errors.map_or(0, Vec::len);
+        let status = if !self.selection.scans("antigravity") {
+            AntigravityUsageScanStatus::Paused
+        } else if failed + discovery_count > 0 && read == 0 && pending == 0 {
+            AntigravityUsageScanStatus::Failed
+        } else if failed + discovery_count + pending > 0 {
+            AntigravityUsageScanStatus::Partial
+        } else {
+            AntigravityUsageScanStatus::Complete
+        };
+        AntigravityUsageScan {
+            checked_at_ms: self.checked_at_ms,
+            status,
+            discovered,
+            read,
+            failed,
+            pending,
+            discovery_errors: discovery_count,
+            error: discovery_errors
+                .and_then(|errors| errors.first())
+                .map(|code| (*code).into())
+                .or_else(|| (unreadable > 0).then(|| "database_read_failed".into()))
+                .or_else(|| (partial > 0).then(|| "database_partial".into())),
         }
     }
 }
@@ -396,7 +438,9 @@ pub fn scan_and_prune(database_path: &Path, selection: &CollectionSelection) -> 
     let now = Utc::now().timestamp_millis();
     let retention_cutoff = now - Duration::days(RETENTION_DAYS).num_milliseconds();
     let report = ingest_sources(&mut connection, retention_cutoff, selection)?;
-    storage::prune_missing_sources(&mut connection, selection)?;
+    storage::prune_missing_sources(&mut connection, |adapter| {
+        selection.scans(adapter) && !report.discovery_errors.contains_key(adapter)
+    })?;
     storage::prune_old_events(&connection, retention_cutoff)?;
     // 预先落盘稳定设备标识，避免后续只读连接上的 sync_view 因首次写设置而失败。
     let _ = sync::device_identity(&connection);
@@ -448,6 +492,8 @@ pub fn build_snapshot(
     selection: &CollectionSelection,
 ) -> Result<UsageSnapshot> {
     let report = scan_and_prune(database_path, selection)?;
+    let _ =
+        quota::refresh_antigravity_quota(database_path, selection.refreshes_quota("antigravity"));
     refresh_quotas(database_path, quota_cache, force, selection)?;
     read_snapshot(database_path, period, report)
 }
@@ -992,6 +1038,12 @@ fn ingest_sources(
 
     for (index, adapter) in adapters.iter().enumerate() {
         let candidates = adapter.discover(horizon_ms);
+        let discovery_errors = adapter.discovery_errors();
+        if !discovery_errors.is_empty() {
+            report
+                .discovery_errors
+                .insert(adapter.id().into(), discovery_errors);
+        }
         let gaps = adapter.coverage_gaps();
         if !gaps.is_empty() {
             report.coverage_gaps.insert(adapter.id().into(), gaps);
@@ -1027,6 +1079,10 @@ fn ingest_sources(
     for (index, candidate) in &queue {
         if Instant::now() >= deadline {
             report.backfill_pending += 1;
+            *report
+                .pending
+                .entry(adapters[*index].id().into())
+                .or_default() += 1;
             continue;
         }
         ingest_candidate(
@@ -1051,7 +1107,10 @@ fn ingest_candidate(
     deadline: Instant,
 ) -> Result<()> {
     match adapter.parse_until(candidate, horizon_ms, deadline) {
-        Ok(None) => report.backfill_pending += 1,
+        Ok(None) => {
+            report.backfill_pending += 1;
+            *report.pending.entry(adapter.id().into()).or_default() += 1;
+        }
         Ok(Some(scan)) => {
             let mut diagnostics = scan.diagnostics;
             if let Ok(outcome) = storage::replace_source(connection, &scan.source, horizon_ms) {
@@ -1269,6 +1328,7 @@ fn query_snapshot_at_inner(
     models.sort_by_key(|model| Reverse(model.tokens));
 
     Ok(UsageSnapshot {
+        antigravity_refresh: None,
         generated_at: Utc::now().to_rfc3339(),
         period: period.into(),
         is_demo: false,
@@ -3098,6 +3158,77 @@ mod tests {
                 .iter()
                 .any(|source| source.id == "opencode-local" && source.quality == "partial"));
         }
+    }
+
+    #[test]
+    fn antigravity_scan_result_preserves_cached_counts_and_distinguishes_failures() {
+        use crate::domain::AntigravityUsageScanStatus;
+        let selection = CollectionSelection::from_ids(["antigravity"]);
+        let mut report = ScanReport::for_selection(&selection);
+        report.discovered.insert("antigravity".into(), 5);
+        report.refreshed.insert("antigravity".into(), 1);
+        let complete = report.antigravity_usage();
+        assert!(matches!(
+            complete.status,
+            AntigravityUsageScanStatus::Complete
+        ));
+        assert_eq!(complete.read, 5, "unchanged ledger sources remain readable");
+
+        report.pending.insert("antigravity".into(), 1);
+        report.errors.insert("antigravity".into(), 1);
+        report
+            .discovery_errors
+            .insert("antigravity".into(), vec!["permission_denied"]);
+        let partial = report.antigravity_usage();
+        assert!(matches!(
+            partial.status,
+            AntigravityUsageScanStatus::Partial
+        ));
+        assert_eq!(
+            (
+                partial.read,
+                partial.failed,
+                partial.pending,
+                partial.discovery_errors
+            ),
+            (3, 1, 1, 1)
+        );
+        assert_eq!(partial.error.as_deref(), Some("permission_denied"));
+
+        report.pending.clear();
+        report.errors.clear();
+        report.discovery_errors.clear();
+        report.diagnostics.insert(
+            "antigravity".into(),
+            AdapterDiagnostics {
+                partial_sources: 1,
+                ..Default::default()
+            },
+        );
+        let partial = report.antigravity_usage();
+        assert_eq!(partial.error.as_deref(), Some("database_partial"));
+        assert_eq!((partial.read, partial.failed), (4, 1));
+
+        report.discovered.clear();
+        report.diagnostics.clear();
+        report
+            .discovery_errors
+            .insert("antigravity".into(), vec!["source_missing"]);
+        assert!(matches!(
+            report.antigravity_usage().status,
+            AntigravityUsageScanStatus::Failed
+        ));
+        report.discovery_errors.clear();
+        assert!(matches!(
+            report.antigravity_usage().status,
+            AntigravityUsageScanStatus::Complete
+        ));
+        assert!(matches!(
+            ScanReport::for_selection(&CollectionSelection::from_ids(["codex"]))
+                .antigravity_usage()
+                .status,
+            AntigravityUsageScanStatus::Paused
+        ));
     }
 
     #[test]

@@ -57,6 +57,7 @@ pub struct HookStatus {
     pub replaced: bool,
     pub last_data_at_ms: Option<i64>,
     pub stale: bool,
+    pub snapshot_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -163,18 +164,14 @@ impl Installer {
     }
 
     fn read_settings(&self) -> Result<Value> {
-        let label = self.host.settings_label;
-        match std::fs::read_to_string(self.settings_path()) {
-            Ok(raw) => {
-                let trimmed = raw.trim_start_matches('\u{feff}');
-                serde_json::from_str(trimmed)
-                    .with_context(|| tr!("{label} 不是有效 JSON", "{label} is not valid JSON"))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-            Err(error) => {
-                Err(error).with_context(|| tr!("无法读取 {label}", "Couldn't read {label}"))
-            }
-        }
+        Ok(
+            read_optional_json(&self.settings_path(), self.host.settings_label)?
+                .unwrap_or_else(|| json!({})),
+        )
+    }
+
+    pub(crate) fn read_quota_snapshot<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>> {
+        read_optional_json(&self.quota_path(), self.host.quota_file)
     }
 
     fn write_settings(&self, settings: &Value) -> Result<()> {
@@ -239,8 +236,10 @@ impl Installer {
                 || self
                     .installed_delegate()
                     .is_some_and(|value| !value.is_empty()));
-        let last_data_at_ms =
-            read_json_file::<ReceivedAt>(&self.quota_path()).map(|file| file.received_at_ms);
+        let (last_data_at_ms, snapshot_error) = match self.read_quota_snapshot::<ReceivedAt>() {
+            Ok(file) => (file.map(|file| file.received_at_ms), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         let now_ms = chrono::Utc::now().timestamp_millis();
         Ok(HookStatus {
             installed,
@@ -250,6 +249,7 @@ impl Installer {
             last_data_at_ms,
             stale: last_data_at_ms
                 .is_some_and(|received| now_ms.saturating_sub(received) > MAX_SNAPSHOT_AGE_MS),
+            snapshot_error,
         })
     }
 
@@ -735,6 +735,37 @@ pub(crate) fn render(
 pub(crate) fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+fn read_optional_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    label: &str,
+) -> Result<Option<T>> {
+    use std::io::ErrorKind;
+
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            return Err(error)
+                .with_context(|| tr!("没有权限读取 {label}", "Permission denied reading {label}"));
+        }
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            return Err(error)
+                .with_context(|| tr!("{label} 不是有效 JSON", "{label} is not valid JSON"));
+        }
+        Err(error) => {
+            return Err(error).with_context(|| tr!("无法读取 {label}", "Couldn't read {label}"));
+        }
+    };
+    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map(Some)
+        .with_context(|| {
+            tr!(
+                "{label} 不是有效的 JSON 或格式不符",
+                "{label} has invalid JSON or an unexpected format"
+            )
+        })
 }
 
 /// 先写同目录的 `<文件名>.tmp-<pid>` 再改名，读者永远看不到半个文件。

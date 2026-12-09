@@ -409,6 +409,13 @@ function ChartState({ pending }) {
   );
 }
 
+function usageUnavailable(snapshot, agentId, tokens) {
+  return snapshot.pending || snapshot.loadError || (
+    agentId === "antigravity" && !snapshot.isDemo && tokens === 0 &&
+    snapshot.antigravityRefresh?.usage?.status !== "complete"
+  );
+}
+
 function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widgetAgents }) {
   const dataUnavailable = snapshot.pending || snapshot.loadError;
   const partial = snapshotIsPartial(snapshot);
@@ -469,6 +476,7 @@ function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widg
           const meta = AGENT_META[agent.id];
           if (!meta) return null;
           const isSelected = selectedAgent === agent.id;
+          const unavailable = usageUnavailable(snapshot, agent.id, agent.tokens);
           return (
             <button
               type="button"
@@ -481,9 +489,9 @@ function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widg
               <AgentMark agentId={agent.id} />
               <span className="agent-copy">
                 <strong>{meta.label}</strong>
-                <small>{snapshot.pending || snapshot.loadError ? "--" : compactTokens(agent.tokens)} tokens</small>
+                <small>{unavailable ? "--" : compactTokens(agent.tokens)} tokens</small>
               </span>
-              <span className="agent-share">{dataUnavailable ? "--" : `${agent.share.toFixed(1)}%`}</span>
+              <span className="agent-share">{unavailable ? "--" : `${agent.share.toFixed(1)}%`}</span>
               <CaretRight size={19} weight="light" aria-hidden="true" />
             </button>
           );
@@ -1033,6 +1041,7 @@ export function App() {
   const loadInFlight = useRef(false);
   const activeLoadPeriod = useRef(null);
   const queuedLoadPeriod = useRef(null);
+  const queuedForceLoad = useRef(false);
   const currentPeriod = useRef(period);
   const agentSelectionRef = useRef(null);
   const rebuildInFlight = useRef(false);
@@ -1042,24 +1051,23 @@ export function App() {
 
   const loadSnapshot = useCallback(async (nextPeriod, options) => {
     if (loadInFlight.current) {
-      // 普通的同周期轮询仍合并；Agent 勾选/排序变化必须排一次同周期请求，
-      // 否则恰逢已有请求进行中时，WidgetKit 会一直保留旧选择。
-      // 已排队的选择刷新也不能被随后到达的普通轮询清掉。
-      if (options?.ensureLatestWidgetAgents || activeLoadPeriod.current !== nextPeriod) {
+      // 手动刷新与 Agent 选择变化必须排队；后来的普通轮询保留已有强制刷新。
+      if (options?.force || options?.ensureLatestWidgetAgents || activeLoadPeriod.current !== nextPeriod) {
         queuedLoadPeriod.current = nextPeriod;
+        queuedForceLoad.current ||= options?.force === true;
       }
       return;
     }
 
     loadInFlight.current = true;
     let periodToLoad = nextPeriod;
-    // force（手动强制刷新）只作用于本次请求；排队的周期切换仍按常规加载。
     let forceLoad = options?.force === true;
     let quotaOnly = options?.quotaOnly === true;
     try {
       while (periodToLoad) {
         activeLoadPeriod.current = periodToLoad;
         queuedLoadPeriod.current = null;
+        queuedForceLoad.current = false;
         const requestId = ++requestSequence.current;
         const quotaOnlyLoad = quotaOnly;
         if (!quotaOnlyLoad) {
@@ -1072,7 +1080,6 @@ export function App() {
               // 每轮都读 ref：排队请求必须拿到最新勾选，不能沿用创建回调时的闭包。
               ...agentSelectionRef.current,
             });
-        forceLoad = false;
         quotaOnly = false;
         if (!next.loadError) {
           lastQuotaCheckAt.current = Date.now();
@@ -1081,9 +1088,19 @@ export function App() {
         // 已载入的本地统计和上一轮额度清成不可用。
         const keepCurrent = quotaOnlyLoad && next.loadError;
         if (requestId === requestSequence.current && !queuedLoadPeriod.current && !keepCurrent) {
-          setSnapshot(next);
+          setSnapshot((previous) => {
+            if (next.antigravityRefresh?.usage || !previous.antigravityRefresh) return next;
+            return {
+              ...next,
+              antigravityRefresh: {
+                ...previous.antigravityRefresh,
+                quota: next.antigravityRefresh?.quota ?? previous.antigravityRefresh.quota,
+              },
+            };
+          });
         }
         periodToLoad = queuedLoadPeriod.current;
+        forceLoad = queuedForceLoad.current;
       }
     } finally {
       activeLoadPeriod.current = null;
@@ -1389,6 +1406,7 @@ export function App() {
     if (selectedAgent === "all") return snapshot.totalTokens;
     return snapshot.agents.find((agent) => agent.id === selectedAgent)?.tokens || 0;
   }, [selectedAgent, snapshot]);
+  const visibleUsageUnavailable = usageUnavailable(snapshot, selectedAgent, visibleTokens);
 
   // 本机装了哪些 Agent，供设置里的分组用。拿不到检测结果时返回 null，
   // 由列表决定不折叠——加载中、演示数据、旧后端都属于"不知道"，
@@ -2014,7 +2032,7 @@ export function App() {
               <header className="hero-copy">
                 <span className="section-kicker">{t(PERIODS.find((item) => item.id === snapshot.period)?.label)}</span>
                 <div className="metric-line" aria-live="polite" aria-atomic="true">
-                  <h1>{snapshot.pending || snapshot.loadError ? "--" : compactTokens(visibleTokens)}</h1>
+                  <h1>{visibleUsageUnavailable ? "--" : compactTokens(visibleTokens)}</h1>
                   <span>tokens</span>
                 </div>
                 <p className="comparison">
@@ -2063,7 +2081,7 @@ export function App() {
                 </p>
               </header>
 
-              {snapshot.pending || snapshot.loadError ? (
+              {visibleUsageUnavailable ? (
                 <ChartState pending={snapshot.pending} />
               ) : (
                 <>
@@ -2089,6 +2107,8 @@ export function App() {
           </>
         ) : activeNav === "settings" ? (
           <SettingsSection
+            antigravityRefresh={snapshot.antigravityRefresh}
+            antigravityRefreshError={snapshot.loadError}
             onSnapshotRefresh={() => {
               loadSnapshot(currentPeriod.current);
               broadcastStateSync("snapshotRefresh", Date.now());

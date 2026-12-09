@@ -6,23 +6,27 @@
 //! 流程"——这才是覆盖面上不去的结构性原因。
 //!
 //! 这里把共同形状抽出来：声明缓存节奏与超时（各家限流策略不同，故随 provider
-//! 声明而非写死），实现一个 `fetch`，在 `registry()` 里列一行。engine 只调
-//! `refresh_all`。
+//! 声明而非写死），实现一个 `fetch`，在 `registry()` 里列一行。Antigravity
+//! 的本地快照通过独立事务导入，其余来源由 `refresh_all` 调度。
 //!
 //! 落库语义对所有来源一致，且不得放宽：**拿到窗口才整体替换该 adapter 的行**
 //! ——来源里消失的窗口（如套餐变更后没有 5 小时窗）不得滞留冒充当前额度；
 //! 拿不到就保留旧行（会随时效在展示层变陈旧），绝不写零值或估算。
 
 use crate::adapters;
+use crate::antigravity_hook::{AntigravityHook, AntigravitySnapshotError};
 use crate::app_server;
 use crate::claude_hook::ClaudeHook;
 use crate::claude_oauth::{self, ClaudeOauth};
 use crate::coding_quota;
-use crate::domain::{CollectionSelection, QuotaSample};
+use crate::domain::{
+    AntigravityQuotaRefresh, AntigravityQuotaRefreshStatus, CollectionSelection, QuotaSample,
+};
 use crate::storage;
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -222,7 +226,6 @@ fn accept_scope(connection: &Connection, adapter: &str, scope: &str) -> Result<i
 
 pub fn registry() -> Vec<Box<dyn QuotaProvider>> {
     let mut providers: Vec<Box<dyn QuotaProvider>> = vec![
-        Box::new(AntigravityQuota),
         Box::new(CodexQuota),
         Box::new(ClaudeQuota),
         Box::new(GrokQuota),
@@ -248,21 +251,113 @@ pub fn registry() -> Vec<Box<dyn QuotaProvider>> {
     providers
 }
 
-/// 官方配额来自 Antigravity CLI 的 statusLine 快照文件。
-struct AntigravityQuota;
+/// Local quota imports commit before external quota providers start their requests.
+pub fn refresh_antigravity_quota(database_path: &Path, enabled: bool) -> AntigravityQuotaRefresh {
+    refresh_antigravity_quota_from(database_path, enabled, &AntigravityHook::detected())
+}
 
-impl QuotaProvider for AntigravityQuota {
-    fn adapter_id(&self) -> &'static str {
-        "antigravity"
+fn antigravity_ledger_revision(connection: &Connection) -> Result<(Option<i64>, usize)> {
+    Ok(connection.query_row(
+        "SELECT MAX(collected_at_ms), COUNT(*) FROM quota_snapshot
+         WHERE adapter_id = 'antigravity' AND quality <> 'official_live'",
+        [],
+        |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as usize)),
+    )?)
+}
+
+fn refresh_antigravity_quota_from(
+    database_path: &Path,
+    enabled: bool,
+    hook: &AntigravityHook,
+) -> AntigravityQuotaRefresh {
+    use AntigravityQuotaRefreshStatus as Status;
+
+    let mut report = AntigravityQuotaRefresh {
+        checked_at_ms: chrono::Utc::now().timestamp_millis(),
+        snapshot_at_ms: None,
+        imported_at_ms: None,
+        status: Status::Paused,
+        window_count: 0,
+    };
+    if let Ok(connection) = storage::open_database_read_only(database_path) {
+        if let Ok((imported, count)) = antigravity_ledger_revision(&connection) {
+            report.imported_at_ms = imported;
+            report.window_count = count;
+        }
+    }
+    if !enabled {
+        return report;
     }
 
-    fn policy(&self) -> QuotaPolicy {
-        QuotaPolicy::new(0, 0, 0)
+    let snapshot = hook.quota_snapshot();
+    if let Ok(Some(snapshot)) = &snapshot {
+        report.snapshot_at_ms = Some(snapshot.received_at_ms);
     }
+    let snapshot = match snapshot {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+            report.status = Status::Waiting;
+            return report;
+        }
+        Err(AntigravitySnapshotError::Invalid) => {
+            report.status = Status::InvalidSnapshot;
+            return report;
+        }
+        Err(AntigravitySnapshotError::ReadFailed) => {
+            report.status = Status::ReadFailed;
+            return report;
+        }
+    };
+    if snapshot.samples.is_empty() || snapshot.received_at_ms <= 0 {
+        report.status = Status::InvalidSnapshot;
+        return report;
+    }
+    if report
+        .imported_at_ms
+        .is_some_and(|time| time >= snapshot.received_at_ms)
+    {
+        report.status = if report.imported_at_ms == Some(snapshot.received_at_ms) {
+            Status::UpToDate
+        } else {
+            Status::OlderSnapshot
+        };
+        return report;
+    }
+    let Ok(mut connection) = storage::open_database(database_path) else {
+        report.status = Status::WriteFailed;
+        return report;
+    };
 
-    fn fetch(&self, _timeout: Duration) -> Result<Vec<QuotaSample>> {
-        Ok(crate::antigravity_hook::AntigravityHook::detected().quota_samples())
+    let import = (|| -> Result<(Status, Option<i64>, usize)> {
+        // Reserve the writer before comparing revisions so an older concurrent
+        // importer cannot overwrite a newer committed snapshot.
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (imported, count) = antigravity_ledger_revision(&tx)?;
+        if imported.is_some_and(|time| time >= snapshot.received_at_ms) {
+            let status = if imported == Some(snapshot.received_at_ms) {
+                Status::UpToDate
+            } else {
+                Status::OlderSnapshot
+            };
+            return Ok((status, imported, count));
+        }
+        write_samples(&tx, "antigravity", &snapshot.samples)?;
+        tx.commit()?;
+        Ok((
+            Status::Imported,
+            Some(snapshot.received_at_ms),
+            snapshot.samples.len(),
+        ))
+    })();
+    match import {
+        Ok((status, imported, count)) => {
+            report.status = status;
+            report.imported_at_ms = imported;
+            report.window_count = count;
+        }
+        Err(_) => report.status = Status::WriteFailed,
     }
+    report
 }
 
 /// Grok Build：本地统一日志里的 credits 快照（非网络 live）。
@@ -437,14 +532,19 @@ pub fn refresh_all(
 
 fn replace_samples(connection: &Connection, adapter: &str, samples: &[QuotaSample]) -> Result<()> {
     let tx = connection.unchecked_transaction()?;
-    tx.execute(
+    write_samples(&tx, adapter, samples)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn write_samples(connection: &Connection, adapter: &str, samples: &[QuotaSample]) -> Result<()> {
+    connection.execute(
         "DELETE FROM quota_snapshot WHERE adapter_id = ?1",
         [adapter],
     )?;
     for sample in samples {
-        storage::upsert_quota(&tx, sample)?;
+        storage::upsert_quota(connection, sample)?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -479,7 +579,8 @@ pub fn apply_deepseek_configuration(
 /// 只删“不再有 provider”的 adapter；仍在注册表里的（含 kimiwork 这类内部源）
 /// 即使本轮拉空也保留旧行（陈旧展示由展示层负责）。
 pub fn prune_unmanaged_quota_rows(connection: &Connection) -> Result<()> {
-    let managed: Vec<&str> = registry().iter().map(|p| p.adapter_id()).collect();
+    let mut managed: Vec<&str> = registry().iter().map(|p| p.adapter_id()).collect();
+    managed.push("antigravity");
     let placeholders = vec!["?"; managed.len()].join(",");
     let sql = format!("DELETE FROM quota_snapshot WHERE adapter_id NOT IN ({placeholders})");
     let mut statement = connection.prepare(&sql)?;
@@ -637,6 +738,171 @@ impl QuotaProvider for HttpQuota {
 mod tests {
     use super::*;
 
+    struct AntigravityFixture(std::path::PathBuf);
+
+    impl AntigravityFixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "metrik-antigravity-import-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn database(&self) -> std::path::PathBuf {
+            self.0.join("ledger.sqlite3")
+        }
+
+        fn hook(&self) -> AntigravityHook {
+            AntigravityHook::with_dir(self.0.clone())
+        }
+
+        fn write(&self, received: i64, remaining: f64) {
+            statusline_write(&self.hook(), received, remaining);
+        }
+    }
+
+    impl Drop for AntigravityFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn statusline_write(hook: &AntigravityHook, received: i64, remaining: f64) {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "receivedAtMs": received,
+            "windows": {
+                "gemini_5h": { "remainingPercent": remaining },
+                "gemini_weekly": { "remainingPercent": remaining }
+            }
+        }))
+        .unwrap();
+        crate::statusline::write_atomically(&hook.quota_path(), &bytes).unwrap();
+    }
+
+    #[test]
+    fn antigravity_import_reads_new_snapshots_without_restart_and_preserves_last_success() {
+        use AntigravityQuotaRefreshStatus as Status;
+        let fixture = AntigravityFixture::new();
+        let path = fixture.database();
+        let hook = fixture.hook();
+        let first_time = chrono::Utc::now().timestamp_millis() - 60_000;
+        assert_eq!(
+            refresh_antigravity_quota_from(&path, true, &hook).status,
+            Status::Waiting
+        );
+        fixture.write(first_time, 75.0);
+        let first = refresh_antigravity_quota_from(&path, true, &hook);
+        assert_eq!(first.status, Status::Imported);
+        assert_eq!(first.imported_at_ms, Some(first_time));
+        assert_eq!(first.window_count, 2);
+
+        let connection = storage::open_database(&path).unwrap();
+        storage::set_app_setting(&connection, "unrelated_appearance", "dark").unwrap();
+        fixture.write(first_time + 1000, 62.0);
+        let second = refresh_antigravity_quota_from(&path, true, &hook);
+        assert_eq!(second.status, Status::Imported);
+        assert_eq!(second.imported_at_ms, Some(first_time + 1000));
+        assert_eq!(
+            refresh_antigravity_quota_from(&path, true, &hook).status,
+            Status::UpToDate
+        );
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            refresh_antigravity_quota_from(&path, true, &hook).status,
+            Status::UpToDate,
+            "unchanged snapshots do not need a writer lock"
+        );
+        connection.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(connection.query_row(
+            "SELECT remaining_percent FROM quota_snapshot WHERE adapter_id='antigravity' LIMIT 1",
+            [], |row| row.get::<_, f64>(0),
+        ).unwrap(), 62.0);
+
+        fixture.write(first_time, 99.0);
+        assert_eq!(
+            refresh_antigravity_quota_from(&path, true, &hook).status,
+            Status::OlderSnapshot
+        );
+        for raw in [
+            "{private fixture",
+            "{\"receivedAtMs\":123,\"windows\":{}}",
+            "{\"receivedAtMs\":123,\"windows\":{\"gemini_5h\":{\"remainingPercent\":150}}}",
+        ] {
+            std::fs::write(hook.quota_path(), raw).unwrap();
+            let invalid = refresh_antigravity_quota_from(&path, true, &hook);
+            assert_eq!(invalid.status, Status::InvalidSnapshot);
+            assert_eq!(invalid.imported_at_ms, Some(first_time + 1000));
+            assert_eq!(invalid.window_count, 2);
+        }
+        std::fs::remove_file(hook.quota_path()).unwrap();
+        let missing = refresh_antigravity_quota_from(&path, true, &hook);
+        assert_eq!(missing.status, Status::Waiting);
+        assert_eq!(missing.imported_at_ms, Some(first_time + 1000));
+
+        std::fs::create_dir(hook.quota_path()).unwrap();
+        let unreadable = refresh_antigravity_quota_from(&path, true, &hook);
+        assert_eq!(unreadable.status, Status::ReadFailed);
+        assert_eq!(unreadable.imported_at_ms, Some(first_time + 1000));
+        std::fs::remove_dir(hook.quota_path()).unwrap();
+
+        fixture.write(first_time + 2000, 42.0);
+        let paused = refresh_antigravity_quota_from(&path, false, &hook);
+        assert_eq!(paused.status, Status::Paused);
+        assert_eq!(paused.imported_at_ms, Some(first_time + 1000));
+        let blocked = fixture.0.join("blocked.sqlite3");
+        std::fs::create_dir(&blocked).unwrap();
+        let failed = refresh_antigravity_quota_from(&blocked, true, &hook);
+        assert_eq!(failed.status, Status::WriteFailed);
+        assert_eq!(failed.snapshot_at_ms, Some(first_time + 2000));
+        prune_unmanaged_quota_rows(&connection).unwrap();
+        assert_eq!(
+            antigravity_ledger_revision(&connection).unwrap(),
+            (Some(first_time + 1000), 2)
+        );
+    }
+
+    #[test]
+    fn antigravity_concurrent_imports_commit_the_newest_revision() {
+        let old = AntigravityFixture::new();
+        let new = AntigravityFixture::new();
+        let path = old.database();
+        let now = chrono::Utc::now().timestamp_millis();
+        old.write(now - 1000, 80.0);
+        new.write(now, 50.0);
+        storage::open_database(&path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let old_read = scope.spawn(|| {
+                barrier.wait();
+                refresh_antigravity_quota_from(&path, true, &old.hook())
+            });
+            let new_read = scope.spawn(|| {
+                barrier.wait();
+                refresh_antigravity_quota_from(&path, true, &new.hook())
+            });
+            assert_ne!(
+                old_read.join().unwrap().status,
+                AntigravityQuotaRefreshStatus::WriteFailed
+            );
+            assert_ne!(
+                new_read.join().unwrap().status,
+                AntigravityQuotaRefreshStatus::WriteFailed
+            );
+        });
+        let connection = storage::open_database(&path).unwrap();
+        assert_eq!(
+            antigravity_ledger_revision(&connection).unwrap(),
+            (Some(now), 2)
+        );
+        assert_eq!(connection.query_row(
+            "SELECT remaining_percent FROM quota_snapshot WHERE adapter_id='antigravity' LIMIT 1",
+            [], |row| row.get::<_, f64>(0),
+        ).unwrap(), 50.0);
+    }
+
     fn memory_ledger() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         connection
@@ -701,7 +967,7 @@ mod tests {
         let connection = memory_ledger();
         // pi 曾是配额源（0.17.1）、Qwen 控制台 cookie 源后来也移除；
         // kimiwork 仍在注册表。
-        for adapter in ["pi", "qwen", "kimiwork"] {
+        for adapter in ["pi", "qwen", "kimiwork", "antigravity"] {
             storage::upsert_quota(
                 &connection,
                 &QuotaSample {
@@ -728,8 +994,8 @@ mod tests {
         };
         assert_eq!(
             left,
-            vec!["kimiwork".to_string()],
-            "pi 与 qwen 残留应被清除、kimiwork 保留"
+            vec!["antigravity".to_string(), "kimiwork".to_string()],
+            "pi 与 qwen 残留应被清除，受支持的来源保留"
         );
     }
 
@@ -746,7 +1012,6 @@ mod tests {
         assert_eq!(
             ids,
             vec![
-                "antigravity",
                 "claude",
                 "codex",
                 "cursor",
