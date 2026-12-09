@@ -2,7 +2,7 @@ use crate::domain::{sane_resets_at_ms, QuotaSample};
 use crate::i18n::tr;
 #[cfg(not(windows))]
 use crate::statusline::shell_single_quote;
-use crate::statusline::{self, read_json_file, Host, Installer};
+use crate::statusline::{self, Host, Installer};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -181,6 +181,17 @@ fn hook_command() -> Result<String> {
 
 pub struct AntigravityHook(Installer);
 
+pub(crate) struct AntigravityQuotaSnapshot {
+    pub received_at_ms: i64,
+    pub samples: Vec<QuotaSample>,
+}
+
+#[derive(Debug)]
+pub(crate) enum AntigravitySnapshotError {
+    Invalid,
+    ReadFailed,
+}
+
 impl std::ops::Deref for AntigravityHook {
     type Target = Installer;
 
@@ -205,18 +216,33 @@ impl AntigravityHook {
         Self(Installer::new(cli_dir, &HOST))
     }
 
-    /// 把钩子落地的全部官方窗口转换成 QuotaSample；文件缺失或格式异常返回空，
-    /// 不猜测、不沿用陈旧文件之外的任何来源。
-    pub fn quota_samples(&self) -> Vec<QuotaSample> {
-        let Some(file) = read_json_file::<QuotaFile>(&self.quota_path()) else {
-            return Vec::new();
+    /// 读取一份完整的钩子快照；不存在、格式错误和读取失败分别返回。
+    pub(crate) fn quota_snapshot(
+        &self,
+    ) -> std::result::Result<Option<AntigravityQuotaSnapshot>, AntigravitySnapshotError> {
+        let file = self.read_quota_snapshot::<QuotaFile>().map_err(|error| {
+            if error.downcast_ref::<serde_json::Error>().is_some()
+                || error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData)
+            {
+                AntigravitySnapshotError::Invalid
+            } else {
+                AntigravitySnapshotError::ReadFailed
+            }
+        })?;
+        let Some(file) = file else {
+            return Ok(None);
         };
-        file.windows
+        let valid = file.windows.iter().all(|(key, window)| {
+            !key.trim().is_empty()
+                && window.remaining_percent.is_finite()
+                && (0.0..=100.0).contains(&window.remaining_percent)
+        });
+        let samples = file
+            .windows
             .iter()
-            .filter(|(_, window)| {
-                window.remaining_percent.is_finite()
-                    && (0.0..=100.0).contains(&window.remaining_percent)
-            })
+            .filter(|_| valid)
             .map(|(key, window)| QuotaSample {
                 adapter_id: "antigravity",
                 window_key: key.clone(),
@@ -228,7 +254,11 @@ impl AntigravityHook {
                 source_label: SOURCE_LABEL.into(),
                 quality: "official_snapshot",
             })
-            .collect()
+            .collect();
+        Ok(Some(AntigravityQuotaSnapshot {
+            received_at_ms: file.received_at_ms,
+            samples,
+        }))
     }
 }
 
@@ -462,35 +492,35 @@ mod tests {
     fn quota_samples_map_hook_file_to_samples() {
         let test = TestDirectory::new("samples");
         let hook = AntigravityHook::with_dir(test.path().to_path_buf());
-        assert!(hook.quota_samples().is_empty());
+        assert!(hook.quota_snapshot().unwrap().is_none());
+        assert!(hook.status().unwrap().snapshot_error.is_none());
+
+        std::fs::write(hook.quota_path(), b"{").unwrap();
+        assert!(matches!(
+            hook.quota_snapshot(),
+            Err(AntigravitySnapshotError::Invalid)
+        ));
+        assert!(hook.status().unwrap().snapshot_error.is_some());
 
         let received = chrono::Utc::now().timestamp_millis();
         let reset = received + 86_400_000;
         let file = QuotaFile {
             received_at_ms: received,
-            windows: [
-                (
-                    "gemini_weekly".to_owned(),
-                    QuotaWindowSnapshot {
-                        remaining_percent: 93.78,
-                        resets_at_ms: Some(reset),
-                    },
-                ),
-                (
-                    "bogus".to_owned(),
-                    QuotaWindowSnapshot {
-                        remaining_percent: 150.0,
-                        resets_at_ms: None,
-                    },
-                ),
-            ]
+            windows: [(
+                "gemini_weekly".to_owned(),
+                QuotaWindowSnapshot {
+                    remaining_percent: 93.78,
+                    resets_at_ms: Some(reset),
+                },
+            )]
             .into_iter()
             .collect(),
         };
         std::fs::write(hook.quota_path(), serde_json::to_vec(&file).unwrap()).unwrap();
 
-        let samples = hook.quota_samples();
-        assert_eq!(samples.len(), 1, "超出 0-100 的窗口必须被拒绝");
+        let samples = hook.quota_snapshot().unwrap().unwrap().samples;
+        assert!(hook.status().unwrap().snapshot_error.is_none());
+        assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].adapter_id, "antigravity");
         assert_eq!(samples[0].window_key, "gemini_weekly");
         assert!((samples[0].remaining_percent - 93.78).abs() < 1e-9);

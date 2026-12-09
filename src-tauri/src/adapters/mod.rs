@@ -155,6 +155,10 @@ pub trait AgentAdapter: Send + Sync {
     fn coverage_gaps(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Fixed discovery failure codes. Paths and source content stay outside diagnostics.
+    fn discovery_errors(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
 }
 
 pub fn discover_jsonl(roots: &[PathBuf], adapter_id: &str, cutoff_ms: i64) -> Vec<SourceCandidate> {

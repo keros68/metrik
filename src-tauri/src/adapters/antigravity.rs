@@ -92,6 +92,7 @@ where
 pub struct AntigravityAdapter {
     /// 桌面版、独立 IDE 和 CLI 各有自己的会话库和摘要库。
     conversation_dirs: Vec<PathBuf>,
+    discovery_errors: Mutex<Vec<&'static str>>,
 }
 
 pub fn antigravity_data_dirs() -> Vec<PathBuf> {
@@ -118,27 +119,71 @@ impl AntigravityAdapter {
                 .into_iter()
                 .map(|dir| dir.join("conversations"))
                 .collect(),
+            discovery_errors: Mutex::new(Vec::new()),
         }
     }
 
     #[cfg(test)]
     fn with_conversation_dirs(conversation_dirs: Vec<PathBuf>) -> Self {
-        Self { conversation_dirs }
+        Self {
+            conversation_dirs,
+            discovery_errors: Mutex::new(Vec::new()),
+        }
     }
 
     /// 全部本地会话库，不看 cutoff：RPC 那边要靠它判断哪些会话已有本地来源。
     /// `-wal`/`-shm` 旁路文件的扩展名不是 `db`，不会混进来。
     fn local_databases(&self) -> Vec<PathBuf> {
-        let mut databases: Vec<PathBuf> = self
-            .conversation_dirs
-            .iter()
-            .filter_map(|dir| std::fs::read_dir(dir).ok())
-            .flat_map(|entries| entries.filter_map(Result::ok))
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("db"))
-            .collect();
+        let mut databases = Vec::new();
+        let mut errors = Vec::new();
+        let mut readable_directory = false;
+        for dir in &self.conversation_dirs {
+            match std::fs::read_dir(dir) {
+                Ok(entries) => {
+                    readable_directory = true;
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => {
+                                let path = entry.path();
+                                if path.extension().and_then(|value| value.to_str()) == Some("db") {
+                                    databases.push(path);
+                                }
+                            }
+                            Err(error) => errors.push(discovery_error_code(error.kind())),
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => errors.push(discovery_error_code(error.kind())),
+            }
+        }
+        if !readable_directory && errors.is_empty() {
+            errors.push("source_missing");
+        }
+        if let Ok(mut stored) = self.discovery_errors.lock() {
+            *stored = errors;
+        }
         databases.sort();
         databases
+    }
+
+    fn local_candidates(&self, database: &Path, cutoff_ms: i64) -> Vec<SourceCandidate> {
+        let mut wal = database.as_os_str().to_os_string();
+        wal.push("-wal");
+        for path in [database.to_path_buf(), PathBuf::from(wal)] {
+            let result = std::fs::metadata(&path).and_then(|metadata| metadata.modified());
+            match result {
+                Ok(_) => {}
+                Err(error) if path != database && error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    if let Ok(mut errors) = self.discovery_errors.lock() {
+                        errors.push(discovery_error_code(error.kind()));
+                    }
+                    return Vec::new();
+                }
+            }
+        }
+        local_conversation_candidate(database, cutoff_ms)
     }
 }
 
@@ -151,7 +196,7 @@ impl AgentAdapter for AntigravityAdapter {
         let databases = self.local_databases();
         let mut candidates: Vec<SourceCandidate> = databases
             .iter()
-            .flat_map(|database| local_conversation_candidate(database, cutoff_ms))
+            .flat_map(|database| self.local_candidates(database, cutoff_ms))
             .collect();
 
         let Some(endpoint) = get_endpoint() else {
@@ -163,6 +208,11 @@ impl AgentAdapter for AntigravityAdapter {
             .collect();
         if let Ok(list) = rpc_call(&endpoint, "GetAllCascadeTrajectories", &json!({})) {
             candidates.extend(rpc_candidates(&list, &local_ids));
+        }
+        if !candidates.is_empty() {
+            if let Ok(mut errors) = self.discovery_errors.lock() {
+                errors.retain(|error| *error != "source_missing");
+            }
         }
         candidates
     }
@@ -200,6 +250,40 @@ impl AgentAdapter for AntigravityAdapter {
             },
             diagnostics,
         })
+    }
+
+    fn discovery_errors(&self) -> Vec<&'static str> {
+        self.discovery_errors
+            .lock()
+            .map(|errors| errors.clone())
+            .unwrap_or_else(|_| vec!["discovery_failed"])
+    }
+
+    fn coverage_gaps(&self) -> Vec<String> {
+        self.discovery_errors()
+            .into_iter()
+            .map(|code| match code {
+                "source_missing" => crate::i18n::tr!(
+                    "未找到 Antigravity 会话目录。",
+                    "Antigravity conversation directories were not found."
+                ),
+                "permission_denied" => crate::i18n::tr!(
+                    "没有权限读取 Antigravity 会话目录。",
+                    "Permission denied reading Antigravity conversation directories."
+                ),
+                _ => crate::i18n::tr!(
+                    "Antigravity 会话目录读取失败。",
+                    "Could not read Antigravity conversation directories."
+                ),
+            })
+            .collect()
+    }
+}
+
+fn discovery_error_code(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        _ => "discovery_failed",
     }
 }
 
@@ -2400,6 +2484,36 @@ mod tests {
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["a.db", "b.db"]);
+    }
+
+    #[test]
+    fn discovery_distinguishes_missing_failed_and_empty_directories_and_recovers() {
+        let test = TestDirectory::new("discovery-status");
+        let path = test.0.join("conversations");
+        let adapter = AntigravityAdapter::with_conversation_dirs(vec![path.clone()]);
+        assert!(adapter.local_databases().is_empty());
+        assert_eq!(adapter.discovery_errors(), ["source_missing"]);
+        assert!(!adapter.coverage_gaps().is_empty());
+
+        std::fs::write(&path, b"not a directory").unwrap();
+        assert!(adapter.local_databases().is_empty());
+        assert_eq!(adapter.discovery_errors(), ["discovery_failed"]);
+        assert!(adapter
+            .coverage_gaps()
+            .iter()
+            .all(|message| !message.contains(&test.0.to_string_lossy().to_string())));
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(adapter.local_databases().is_empty());
+        assert!(adapter.discovery_errors().is_empty());
+        assert!(adapter.coverage_gaps().is_empty());
+
+        let missing_database = path.join("disappeared.db");
+        assert!(adapter.local_candidates(&missing_database, 0).is_empty());
+        assert_eq!(adapter.discovery_errors(), ["discovery_failed"]);
+        assert!(adapter.local_databases().is_empty());
+        assert!(adapter.discovery_errors().is_empty());
     }
 
     #[test]

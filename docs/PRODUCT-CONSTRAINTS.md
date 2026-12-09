@@ -10,6 +10,9 @@ change.
   Keep them visibly separate and never present an estimate as official billing.
 - Antigravity quota comes from the official CLI's `statusLine` payload. Desktop
   and IDE conversation records provide token history.
+- Antigravity's local quota import completes independently of other providers.
+  Data sources shows the last import and usage scan results. Copyable diagnostics
+  contain status, timestamps, and counts, with no source paths or account details.
 - Cost estimation prices only models that can still appear in logs within the
   182-day parse horizon. Generations superseded before that horizon are pruned
   from the pricing table at generation time and reported as unpriced; a rescan

@@ -717,7 +717,7 @@ pub fn upsert_quota(connection: &Connection, quota: &QuotaSample) -> Result<()> 
 
 pub fn prune_missing_sources(
     connection: &mut Connection,
-    selection: &CollectionSelection,
+    should_prune: impl Fn(&str) -> bool,
 ) -> Result<()> {
     let mut statement =
         connection.prepare("SELECT source_seq, locator, adapter_id FROM scan_source")?;
@@ -732,9 +732,9 @@ pub fn prune_missing_sources(
         .filter_map(Result::ok)
         // `antigravity://` 这类 RPC 定位符不在磁盘上，存在性判断对它们无意义。
         .filter(|(_, locator, adapter)| {
-            selection.scans(adapter)
+            should_prune(adapter)
                 && !locator.to_string_lossy().contains("://")
-                && !locator.exists()
+                && matches!(locator.try_exists(), Ok(false))
         })
         .map(|(source_seq, _, _)| source_seq)
         .collect();
@@ -1115,7 +1115,7 @@ mod tests {
         )
         .unwrap();
 
-        prune_missing_sources(&mut connection, &CollectionSelection::default()).unwrap();
+        prune_missing_sources(&mut connection, |_| true).unwrap();
 
         let adapters: Vec<String> = connection
             .prepare("SELECT adapter_id FROM usage_event")
@@ -1213,7 +1213,7 @@ mod tests {
             )
             .unwrap();
         let selection = CollectionSelection::from_ids(["codex"]);
-        prune_missing_sources(&mut connection, &selection).unwrap();
+        prune_missing_sources(&mut connection, |adapter| selection.scans(adapter)).unwrap();
         reset_derived_ledger_connection(&mut connection, &selection).unwrap();
         for table in ["scan_source", "usage_event"] {
             let adapter: String = connection

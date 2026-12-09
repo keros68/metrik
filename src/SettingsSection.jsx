@@ -61,26 +61,39 @@ function FeedbackLine({ feedback }) {
 
 // 设置页里「读状态 + 一键开关」的数据来源共用这一套：首次读取状态，开关后
 // 用返回的新状态替换并刷新快照。文案是中文原文，渲染时经 feedbackText 翻译。
-function useSourceToggle({ load, save, loadError, enabledText, disabledText, onSnapshotRefresh }) {
+function useSourceToggle({ load, save, loadError, showLoadErrorDetail, reloadKey, enabledText, disabledText, onSnapshotRefresh }) {
   const [status, setStatus] = useState(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const statusRequest = useRef(0);
+  const toggleInFlight = useRef(false);
 
   useEffect(() => {
+    if (toggleInFlight.current) return;
     let cancelled = false;
+    const request = ++statusRequest.current;
     load()
       .then((value) => {
-        if (!cancelled) setStatus(value);
+        if (!cancelled && request === statusRequest.current) {
+          setStatus(value);
+          setFeedback((current) => current?.loadFailed ? null : current);
+        }
       })
-      .catch(() => {
-        if (!cancelled) setFeedback({ tone: "error", text: loadError });
+      .catch((error) => {
+        if (cancelled || request !== statusRequest.current) return;
+        const message = typeof error === "string" ? error : error?.message;
+        setFeedback(showLoadErrorDetail && message
+          ? { tone: "error", message, loadFailed: true }
+          : { tone: "error", text: loadError, loadFailed: true });
       });
     return () => {
       cancelled = true;
     };
-  }, [load, loadError]);
+  }, [load, loadError, showLoadErrorDetail, reloadKey]);
 
   const toggle = async (enabled) => {
+    ++statusRequest.current;
+    toggleInFlight.current = true;
     setBusy(true);
     setFeedback(null);
     try {
@@ -90,6 +103,7 @@ function useSourceToggle({ load, save, loadError, enabledText, disabledText, onS
     } catch (error) {
       setFeedback({ tone: "error", message: `${error}` });
     } finally {
+      toggleInFlight.current = false;
       setBusy(false);
     }
   };
@@ -115,12 +129,15 @@ function HookCard({
   installedMessage,
   waitingLabel,
   onSnapshotRefresh,
+  reloadKey,
   children,
 }) {
   const { status, busy, feedback, toggle } = useSourceToggle({
     load: getStatus,
     save: setHook,
     loadError: "钩子状态读取失败。",
+    showLoadErrorDetail: true,
+    reloadKey,
     enabledText: installedMessage,
     disabledText: "钩子已卸载，statusLine 设置已恢复。",
     onSnapshotRefresh,
@@ -154,8 +171,8 @@ function HookCard({
                       ...(status.chained ? [t("已串联原有状态栏")] : []),
                       status.lastDataAtMs
                         ? t(status.stale ? "数据已过期 {time}" : "最近数据 {time}", { time: formatSyncTime(status.lastDataAtMs) })
-                        : waitingLabel,
-                    ].join(" · ")
+                        : status.snapshotError ? "" : waitingLabel,
+                    ].filter(Boolean).join(" · ")
                   : status.conflict
                     ? t("未安装 · 现有 statusLine 缺少 command 字段，无法串联")
                     : status.replaced
@@ -166,8 +183,142 @@ function HookCard({
           </dl>
         </>
       )}
+      {status?.installed && status.snapshotError && (
+        <FeedbackLine feedback={{ tone: "error", message: status.snapshotError }} />
+      )}
       <FeedbackLine feedback={feedback} />
       {children}
+    </div>
+  );
+}
+
+const ANTIGRAVITY_QUOTA_RESULTS = {
+  paused: "采集已暂停",
+  waiting: "等待 CLI 写入额度快照",
+  invalid_snapshot: "额度快照格式无效，保留上次成功数据",
+  read_failed: "额度快照读取失败，保留上次成功数据",
+  write_failed: "额度写入账本失败，保留上次成功数据",
+  imported: "新额度已写入账本",
+  up_to_date: "账本已是最新快照",
+  older_snapshot: "快照早于账本，保留较新数据",
+};
+
+const ANTIGRAVITY_USAGE_RESULTS = {
+  paused: "采集已暂停",
+  complete: "用量扫描完成",
+  partial: "用量扫描未完成",
+  failed: "用量扫描失败",
+};
+
+const ANTIGRAVITY_SCAN_ERRORS = {
+  source_missing: "尚未发现会话目录",
+  permission_denied: "没有权限读取会话目录",
+  discovery_failed: "会话目录读取失败",
+  database_read_failed: "会话数据库读取失败",
+  database_partial: "部分会话用量读取不完整",
+};
+
+function antigravityDiagnosticText(refresh, refreshError) {
+  const quota = refresh?.quota;
+  const usage = refresh?.usage;
+  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const timestamp = (value) => Number.isSafeInteger(value) && value > 0 ? value : null;
+  return JSON.stringify({
+    app: "Metrik",
+    version: __APP_VERSION__,
+    source: "antigravity",
+    refreshFailed: refreshError === true,
+    quota: quota ? {
+      status: Object.hasOwn(ANTIGRAVITY_QUOTA_RESULTS, quota.status) ? quota.status : "unknown",
+      checkedAtMs: timestamp(quota.checkedAtMs),
+      snapshotAtMs: timestamp(quota.snapshotAtMs),
+      importedAtMs: timestamp(quota.importedAtMs),
+      windowCount: count(quota.windowCount),
+    } : null,
+    usage: usage ? {
+      status: Object.hasOwn(ANTIGRAVITY_USAGE_RESULTS, usage.status) ? usage.status : "unknown",
+      checkedAtMs: timestamp(usage.checkedAtMs),
+      discovered: count(usage.discovered),
+      read: count(usage.read),
+      failed: count(usage.failed),
+      pending: count(usage.pending),
+      discoveryErrors: count(usage.discoveryErrors),
+      error: Object.hasOwn(ANTIGRAVITY_SCAN_ERRORS, usage.error) ? usage.error : null,
+    } : null,
+  }, null, 2);
+}
+
+function AntigravityRefreshResult({ refresh, refreshError }) {
+  const [feedback, setFeedback] = useState(null);
+  const quota = refresh?.quota;
+  const usage = refresh?.usage;
+  const time = (value) => Number.isFinite(value) && value > 0 ? formatSyncTime(value) : t("尚未记录");
+
+  useEffect(() => {
+    setFeedback(null);
+  }, [quota?.checkedAtMs, usage?.checkedAtMs, refreshError]);
+
+  const copyDiagnostics = async () => {
+    try {
+      await navigator.clipboard.writeText(antigravityDiagnosticText(refresh, refreshError));
+      setFeedback({ tone: "success", text: "诊断已复制" });
+    } catch {
+      setFeedback({ tone: "error", text: "诊断复制失败，请重试" });
+    }
+  };
+
+  return (
+    <div className="settings-subsection">
+      <h3>{t("刷新结果")}</h3>
+      {refreshError && (
+        <FeedbackLine feedback={{ tone: "error", text: "本轮刷新失败，下方保留上次检查结果" }} />
+      )}
+      <dl className="settings-status">
+        <div>
+          <dt>{t("额度导入")}</dt>
+          <dd>
+            {t(ANTIGRAVITY_QUOTA_RESULTS[quota?.status] || "尚未检查")}
+            {quota && quota.windowCount > 0 && t(" · {count} 个窗口", { count: formatNumber(quota.windowCount) })}
+          </dd>
+        </div>
+        {quota && (
+          <>
+            <div><dt>{t("本轮检查")}</dt><dd>{time(quota.checkedAtMs)}</dd></div>
+            <div><dt>{t("快照时间")}</dt><dd>{time(quota.snapshotAtMs)}</dd></div>
+            <div><dt>{t("账本快照时间")}</dt><dd>{time(quota.importedAtMs)}</dd></div>
+          </>
+        )}
+        <div>
+          <dt>{t("本地用量")}</dt>
+          <dd>{t(ANTIGRAVITY_USAGE_RESULTS[usage?.status] || "尚未扫描")}</dd>
+        </div>
+        {usage && usage.status !== "paused" && (
+          <>
+            <div><dt>{t("扫描时间")}</dt><dd>{time(usage.checkedAtMs)}</dd></div>
+            <div>
+              <dt>{t("会话来源")}</dt>
+              <dd>{t("发现 {discovered} · 已读取 {read} · 失败 {failed} · 待处理 {pending}", {
+                discovered: formatNumber(usage.discovered),
+                read: formatNumber(usage.read),
+                failed: formatNumber(usage.failed),
+                pending: formatNumber(usage.pending),
+              })}</dd>
+            </div>
+            {usage.discoveryErrors > 0 && (
+              <div><dt>{t("目录读取失败")}</dt><dd>{formatNumber(usage.discoveryErrors)}</dd></div>
+            )}
+          </>
+        )}
+      </dl>
+      {usage?.error && ANTIGRAVITY_SCAN_ERRORS[usage.error] && (
+        <FeedbackLine feedback={{ tone: "error", text: ANTIGRAVITY_SCAN_ERRORS[usage.error] }} />
+      )}
+      <div className="settings-directory-row">
+        <button type="button" className="ledger-button ledger-button--secondary" onClick={copyDiagnostics}>
+          {t("复制诊断")}
+        </button>
+      </div>
+      <FeedbackLine feedback={feedback} />
     </div>
   );
 }
@@ -1248,7 +1399,7 @@ const SETTINGS_TABS = [
   },
 ];
 
-export function SettingsSection({ onSnapshotRefresh, widgetAgents, onToggleWidgetAgent, onMoveWidgetAgent, stripAgents, onToggleStripAgent, onMoveStripAgent, detectedAgents, trayBadgeEnabled, onToggleTrayBadge, glassAlpha, onGlassAlpha, glassTint, onGlassTint, glassInk, onGlassInk, uiScale, onUiScale, stripScale, onStripScale, edgeAutoHide, onEdgeAutoHideChange, surfaceVisibility, onSetSurfaceVisible, pinned, onPinnedChange, pinnedHoverMode, onPinnedHoverMode, pinnedHoverOpacity, onPinnedHoverOpacity, theme, onThemeChange, autoUpdateCheck, onAutoUpdateCheck, availableUpdate }) {
+export function SettingsSection({ onSnapshotRefresh, antigravityRefresh, antigravityRefreshError, widgetAgents, onToggleWidgetAgent, onMoveWidgetAgent, stripAgents, onToggleStripAgent, onMoveStripAgent, detectedAgents, trayBadgeEnabled, onToggleTrayBadge, glassAlpha, onGlassAlpha, glassTint, onGlassTint, glassInk, onGlassInk, uiScale, onUiScale, stripScale, onStripScale, edgeAutoHide, onEdgeAutoHideChange, surfaceVisibility, onSetSurfaceVisible, pinned, onPinnedChange, pinnedHoverMode, onPinnedHoverMode, pinnedHoverOpacity, onPinnedHoverOpacity, theme, onThemeChange, autoUpdateCheck, onAutoUpdateCheck, availableUpdate }) {
   const [settings, setSettings] = useState(null);
   const [directoryInput, setDirectoryInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1406,7 +1557,10 @@ export function SettingsSection({ onSnapshotRefresh, widgetAgents, onToggleWidge
               installedMessage={"钩子已安装。下次 Antigravity CLI 刷新状态后，此处显示官方额度窗口。"}
               waitingLabel={t("等待 Antigravity CLI 下次刷新状态")}
               onSnapshotRefresh={onSnapshotRefresh}
-            />
+              reloadKey={antigravityRefresh?.quota?.checkedAtMs}
+            >
+              <AntigravityRefreshResult refresh={antigravityRefresh} refreshError={antigravityRefreshError} />
+            </HookCard>
             <QoderQuotaCard onSnapshotRefresh={onSnapshotRefresh} />
             <DeepSeekBalanceCard onSnapshotRefresh={onSnapshotRefresh} />
             <AccountSourceCard source="cursor" onSnapshotRefresh={onSnapshotRefresh} />

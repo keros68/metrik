@@ -437,6 +437,60 @@ pub struct UsageSnapshot {
     pub sources: Vec<SourceView>,
     pub cost: CostSummary,
     pub indexing: IndexingView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity_refresh: Option<AntigravityRefresh>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityRefresh {
+    pub quota: Option<AntigravityQuotaRefresh>,
+    pub usage: Option<AntigravityUsageScan>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityQuotaRefresh {
+    pub checked_at_ms: i64,
+    pub snapshot_at_ms: Option<i64>,
+    pub imported_at_ms: Option<i64>,
+    pub status: AntigravityQuotaRefreshStatus,
+    pub window_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityQuotaRefreshStatus {
+    Paused,
+    Waiting,
+    InvalidSnapshot,
+    ReadFailed,
+    WriteFailed,
+    Imported,
+    UpToDate,
+    OlderSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityUsageScan {
+    pub checked_at_ms: i64,
+    pub status: AntigravityUsageScanStatus,
+    pub discovered: usize,
+    pub read: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub discovery_errors: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntigravityUsageScanStatus {
+    Paused,
+    Complete,
+    Partial,
+    Failed,
 }
 
 /// 历史索引的补齐进度。日志按固定的保留期视界解析，与 UI 选的周期无关；

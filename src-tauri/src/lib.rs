@@ -487,6 +487,39 @@ fn collection_selection(
     CollectionSelection::from_ids(widget.into_iter().chain(strip.iter().map(String::as_str)))
 }
 
+fn read_refreshed_snapshot(
+    database_path: &Path,
+    period: &str,
+    report: engine::ScanReport,
+    quota: domain::AntigravityQuotaRefresh,
+    usage: Option<domain::AntigravityUsageScan>,
+) -> Result<UsageSnapshot> {
+    let mut snapshot = engine::read_snapshot(database_path, period, report)?;
+    if matches!(
+        quota.status,
+        domain::AntigravityQuotaRefreshStatus::Waiting
+            | domain::AntigravityQuotaRefreshStatus::InvalidSnapshot
+            | domain::AntigravityQuotaRefreshStatus::ReadFailed
+            | domain::AntigravityQuotaRefreshStatus::WriteFailed
+            | domain::AntigravityQuotaRefreshStatus::OlderSnapshot
+    ) {
+        if let Some(agent_quota) = snapshot
+            .agent_quotas
+            .iter_mut()
+            .find(|agent| agent.agent == "antigravity")
+        {
+            for window in &mut agent_quota.windows {
+                window.view.stale = true;
+            }
+        }
+    }
+    snapshot.antigravity_refresh = Some(domain::AntigravityRefresh {
+        quota: Some(quota),
+        usage,
+    });
+    Ok(snapshot)
+}
+
 #[tauri::command]
 async fn usage_snapshot(
     period: String,
@@ -504,12 +537,16 @@ async fn usage_snapshot(
     run_blocking(move || {
         // 本地日志扫描与官方额度网络拉取各自持独立互斥锁：慢速远端配额端点
         // 绝不阻塞本地日志扫描、设置读写或只读页面打开。
-        let (report, selection, widget_agents) = {
+        let (report, selection, widget_agents, antigravity_quota) = {
             let _gate = lock_scan(&scan_gate)?;
             let widget_agents = refresh_widget_agents(&database_path, widget_agents, true);
             let selection = collection_selection(widget_agents.as_deref(), strip_agents.as_deref());
+            let antigravity_quota = quota::refresh_antigravity_quota(
+                &database_path,
+                selection.refreshes_quota("antigravity"),
+            );
             let report = engine::scan_and_prune(&database_path, &selection)?;
-            (report, selection, widget_agents)
+            (report, selection, widget_agents, antigravity_quota)
         };
         {
             let _qgate = quota_gate
@@ -522,7 +559,14 @@ async fn usage_snapshot(
                 &selection,
             )?;
         }
-        let snapshot = engine::read_snapshot(&database_path, &period, report)?;
+        let antigravity_usage = report.antigravity_usage();
+        let snapshot = read_refreshed_snapshot(
+            &database_path,
+            &period,
+            report,
+            antigravity_quota,
+            Some(antigravity_usage),
+        )?;
 
         if let Err(error) = storage::open_database(&database_path).and_then(|connection| {
             quota_alerts::check(
@@ -572,16 +616,22 @@ async fn quota_snapshot(
     run_blocking(move || {
         let widget_agents = refresh_widget_agents(&database_path, widget_agents, false);
         let selection = collection_selection(widget_agents.as_deref(), strip_agents.as_deref());
+        let antigravity_quota = quota::refresh_antigravity_quota(
+            &database_path,
+            selection.refreshes_quota("antigravity"),
+        );
         {
             let _qgate = quota_gate
                 .lock()
                 .map_err(|_| anyhow::anyhow!("quota refresh lock poisoned"))?;
             engine::refresh_quotas(&database_path, &quota_cache, false, &selection)?;
         }
-        engine::read_snapshot(
+        read_refreshed_snapshot(
             &database_path,
             &period,
             engine::ScanReport::for_selection(&selection),
+            antigravity_quota,
+            None,
         )
     })
     .await
@@ -822,13 +872,24 @@ async fn rebuild_local_ledger(
                 selection,
             )
         };
+        let antigravity_quota = quota::refresh_antigravity_quota(
+            &database_path,
+            selection.refreshes_quota("antigravity"),
+        );
         {
             let _gate = quota_gate
                 .lock()
                 .map_err(|_| anyhow::anyhow!("quota refresh lock poisoned"))?;
             engine::refresh_quotas(&database_path, &quota_cache, false, &selection)?;
         }
-        engine::read_snapshot(&database_path, &period, report)
+        let antigravity_usage = report.antigravity_usage();
+        read_refreshed_snapshot(
+            &database_path,
+            &period,
+            report,
+            antigravity_quota,
+            Some(antigravity_usage),
+        )
     })
     .await
 }
@@ -2987,18 +3048,8 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             restore_linux_startup_position(app.app_handle());
 
-            #[cfg(all(desktop, not(target_os = "macos")))]
+            #[cfg(target_os = "linux")]
             setup_tray(app)?;
-
-            #[cfg(windows)]
-            if let Some(window) = app.get_webview_window("main") {
-                if let Ok(hwnd) = window.hwnd() {
-                    disable_system_corner_rounding(hwnd.0 as isize);
-                }
-            }
-
-            #[cfg(windows)]
-            strip_detail::setup(app)?;
 
             #[cfg(target_os = "macos")]
             match engine::build_cached_snapshot(&database_path, "today") {
@@ -3088,7 +3139,24 @@ pub fn run() {
                 pinned_hover_monitors: Mutex::new(HashMap::new()),
             });
             #[cfg(windows)]
-            app.manage(strip_detail::StripDetailState::default());
+            {
+                app.manage(strip_detail::StripDetailState::default());
+                strip_detail::setup(app)?;
+                setup_tray(app)?;
+
+                // The compact webview can invoke startup commands as soon as it loads.
+                let config = app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|window| window.label == "main")
+                    .context("missing Windows compact window configuration")?;
+                let window = tauri::WebviewWindowBuilder::from_config(app, config)?.build()?;
+                if let Ok(hwnd) = window.hwnd() {
+                    disable_system_corner_rounding(hwnd.0 as isize);
+                }
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
