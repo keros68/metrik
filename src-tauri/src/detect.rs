@@ -56,7 +56,8 @@ pub fn table() -> Vec<AgentProbe> {
             // key 也算检测到（deepseek 探针同款）。
             id: "opencode",
             probe: Probe::Credential(|| {
-                opencode_data_dir().exists() || coding_quota::opencode_go_credential_available()
+                crate::local_file::path_exists(&opencode_data_dir())
+                    || coding_quota::opencode_go_credential_available()
             }),
         },
         AgentProbe {
@@ -143,7 +144,9 @@ pub fn installed_agents(selection: &crate::domain::CollectionSelection) -> Vec<&
     table()
         .into_iter()
         .filter(|entry| match &entry.probe {
-            Probe::Paths(paths) => paths.iter().any(|path| path.exists()),
+            Probe::Paths(paths) => paths
+                .iter()
+                .any(|path| crate::local_file::path_exists(path)),
             Probe::Credential(check) => selection.contains(entry.id) && check(),
         })
         .map(|entry| entry.id)

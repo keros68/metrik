@@ -210,8 +210,15 @@ const ANTIGRAVITY_USAGE_RESULTS = {
   failed: "用量扫描失败",
 };
 
+const ANTIGRAVITY_QUOTA_ERRORS = {
+  untrusted_mount_point: "当前进程受 Windows 安装程序限制，无法访问目录联接（错误 448），完整退出并重新打开 Metrik 可恢复",
+  permission_denied: "没有权限读取额度快照",
+  read_failed: "额度快照读取失败",
+};
+
 const ANTIGRAVITY_SCAN_ERRORS = {
   source_missing: "尚未发现会话目录",
+  untrusted_mount_point: "当前进程受 Windows 安装程序限制，无法访问目录联接中的会话目录（错误 448），完整退出并重新打开 Metrik 可恢复",
   permission_denied: "没有权限读取会话目录",
   discovery_failed: "会话目录读取失败",
   database_read_failed: "会话数据库读取失败",
@@ -222,18 +229,22 @@ function antigravityDiagnosticText(refresh, refreshError) {
   const quota = refresh?.quota;
   const usage = refresh?.usage;
   const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const osError = (value) => Number.isSafeInteger(value) ? value : null;
   const timestamp = (value) => Number.isSafeInteger(value) && value > 0 ? value : null;
   return JSON.stringify({
     app: "Metrik",
     version: __APP_VERSION__,
     source: "antigravity",
     refreshFailed: refreshError === true,
+    redirectionTrustEnforced: refresh?.redirectionTrustEnforced === true,
     quota: quota ? {
       status: Object.hasOwn(ANTIGRAVITY_QUOTA_RESULTS, quota.status) ? quota.status : "unknown",
       checkedAtMs: timestamp(quota.checkedAtMs),
       snapshotAtMs: timestamp(quota.snapshotAtMs),
       importedAtMs: timestamp(quota.importedAtMs),
       windowCount: count(quota.windowCount),
+      ...(Object.hasOwn(ANTIGRAVITY_QUOTA_ERRORS, quota.error) ? { error: quota.error } : {}),
+      ...(osError(quota.osError) !== null ? { osError: quota.osError } : {}),
     } : null,
     usage: usage ? {
       status: Object.hasOwn(ANTIGRAVITY_USAGE_RESULTS, usage.status) ? usage.status : "unknown",
@@ -244,6 +255,7 @@ function antigravityDiagnosticText(refresh, refreshError) {
       pending: count(usage.pending),
       discoveryErrors: count(usage.discoveryErrors),
       error: Object.hasOwn(ANTIGRAVITY_SCAN_ERRORS, usage.error) ? usage.error : null,
+      ...(osError(usage.osError) !== null ? { osError: usage.osError } : {}),
     } : null,
   }, null, 2);
 }
@@ -310,6 +322,9 @@ function AntigravityRefreshResult({ refresh, refreshError }) {
           </>
         )}
       </dl>
+      {quota?.error === "untrusted_mount_point" && (
+        <FeedbackLine feedback={{ tone: "error", text: ANTIGRAVITY_QUOTA_ERRORS.untrusted_mount_point }} />
+      )}
       {usage?.error && ANTIGRAVITY_SCAN_ERRORS[usage.error] && (
         <FeedbackLine feedback={{ tone: "error", text: ANTIGRAVITY_SCAN_ERRORS[usage.error] }} />
       )}

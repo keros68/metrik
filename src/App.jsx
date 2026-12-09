@@ -410,9 +410,10 @@ function ChartState({ pending }) {
 }
 
 function usageUnavailable(snapshot, agentId, tokens) {
+  const usageStatus = snapshot.antigravityRefresh?.usage?.status;
   return snapshot.pending || snapshot.loadError || (
     agentId === "antigravity" && !snapshot.isDemo && tokens === 0 &&
-    snapshot.antigravityRefresh?.usage?.status !== "complete"
+    usageStatus != null && usageStatus !== "complete" && usageStatus !== "paused"
   );
 }
 

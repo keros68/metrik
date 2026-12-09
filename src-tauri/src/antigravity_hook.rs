@@ -189,7 +189,10 @@ pub(crate) struct AntigravityQuotaSnapshot {
 #[derive(Debug)]
 pub(crate) enum AntigravitySnapshotError {
     Invalid,
-    ReadFailed,
+    ReadFailed {
+        code: &'static str,
+        os_error: Option<i32>,
+    },
 }
 
 impl std::ops::Deref for AntigravityHook {
@@ -221,14 +224,27 @@ impl AntigravityHook {
         &self,
     ) -> std::result::Result<Option<AntigravityQuotaSnapshot>, AntigravitySnapshotError> {
         let file = self.read_quota_snapshot::<QuotaFile>().map_err(|error| {
+            let io_error = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<std::io::Error>());
             if error.downcast_ref::<serde_json::Error>().is_some()
-                || error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData)
+                || io_error.is_some_and(|cause| cause.kind() == std::io::ErrorKind::InvalidData)
             {
                 AntigravitySnapshotError::Invalid
             } else {
-                AntigravitySnapshotError::ReadFailed
+                let code = match io_error {
+                    Some(cause) if crate::local_file::is_untrusted_mount_point(cause) => {
+                        "untrusted_mount_point"
+                    }
+                    Some(cause) if cause.kind() == std::io::ErrorKind::PermissionDenied => {
+                        "permission_denied"
+                    }
+                    _ => "read_failed",
+                };
+                AntigravitySnapshotError::ReadFailed {
+                    code,
+                    os_error: io_error.and_then(std::io::Error::raw_os_error),
+                }
             }
         })?;
         let Some(file) = file else {
