@@ -1,0 +1,59 @@
+name: Native UI smoke
+
+on:
+  push:
+    branches: [codex/metrik-v160-native-msi-smoke]
+
+permissions:
+  contents: read
+
+env:
+  METRIK_NATIVE_SMOKE: '1'
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@9423510f11512992cb6c790b35e139796f7ac612
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.platform }}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev dbus-x11 weston xvfb xauth
+      - run: npm ci
+      - run: npx tauri build --debug --no-bundle
+      - if: runner.os == 'Windows'
+        run: python -c "import subprocess; subprocess.run(['src-tauri/target/debug/metrik.exe'], timeout=110, check=True)"
+      - if: runner.os == 'Linux'
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          export WAYLAND_DISPLAY=metrik-smoke
+          export GDK_BACKEND=wayland
+          export WEBKIT_DISABLE_DMABUF_RENDERER=1
+          export LIBGL_ALWAYS_SOFTWARE=1
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24' bash -euo pipefail -c '
+            weston --backend=x11-backend.so --socket="$WAYLAND_DISPLAY" --width=1280 --height=900 --idle-time=0 > /tmp/metrik-weston.log 2>&1 &
+            for attempt in $(seq 1 100); do
+              test ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" || break
+              sleep .1
+            done
+            if test ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"; then
+              cat /tmp/metrik-weston.log
+              exit 1
+            fi
+            timeout 110s src-tauri/target/debug/metrik
+          '

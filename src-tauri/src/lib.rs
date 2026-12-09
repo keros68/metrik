@@ -11,6 +11,8 @@ mod domain;
 mod engine;
 mod i18n;
 mod local_file;
+#[cfg(any(windows, target_os = "linux"))]
+mod native_smoke;
 #[cfg(target_os = "macos")]
 mod macos;
 mod pi_providers;
@@ -3158,6 +3160,10 @@ pub fn run() {
                     disable_system_corner_rounding(hwnd.0 as isize);
                 }
             }
+            #[cfg(any(windows, target_os = "linux"))]
+            if std::env::var_os("METRIK_NATIVE_SMOKE").is_some() {
+                native_smoke::start(app.handle().clone());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -3211,6 +3217,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(any(windows, target_os = "linux"))]
+            native_smoke::native_smoke_report,
             usage_snapshot,
             response_speed_status,
             set_response_speed_collection,

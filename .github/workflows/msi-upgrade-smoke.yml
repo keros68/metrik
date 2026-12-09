@@ -1,0 +1,109 @@
+name: Windows MSI upgrade smoke
+
+on:
+  push:
+    branches: [codex/metrik-v160-native-msi-smoke]
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+      - name: Use the uninstrumented candidate
+        shell: pwsh
+        run: git checkout --detach 'HEAD^'
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@9423510f11512992cb6c790b35e139796f7ac612
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: src-tauri
+          key: windows-latest
+      - run: npm ci
+      - name: Bundle the MSI candidate
+        shell: pwsh
+        run: |
+          $override = Join-Path $env:RUNNER_TEMP 'msi-candidate.json'
+          '{"version":"1.6.0","bundle":{"createUpdaterArtifacts":false}}' | Set-Content $override
+          npx tauri build --debug --bundles msi --config $override
+      - name: Install v1.5.0 and upgrade to the candidate with auto-launch
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'metrik-msi-smoke'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          gh release download v1.5.0 --pattern '*_x64_en-US.msi' --dir $fixture
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the baseline MSI' }
+          $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+          $baseline = Get-ChildItem $fixture -Filter '*.msi' | Select-Object -First 1
+          $candidate = Get-ChildItem src-tauri/target/debug/bundle/msi -Filter '*1.6.0*.msi'
+          if (@($candidate).Count -ne 1) { throw 'Expected a single MSI candidate' }
+
+          function Install-MetrikMsi($msi, $label, $launch) {
+            $log = Join-Path $fixture "$label.log"
+            $argv = @('/i', ('"{0}"' -f $msi.FullName), '/passive', '/norestart',
+              'REBOOT=ReallySuppress', '/L*v', ('"{0}"' -f $log))
+            if ($launch) { $argv += 'AUTOLAUNCHAPP=True' }
+            $installer = Start-Process msiexec.exe -ArgumentList $argv -PassThru
+            if (!$installer.WaitForExit(180000)) { throw "MSI $label did not exit" }
+            Write-Host "$label MSI exit code $($installer.ExitCode)"
+            if ($installer.ExitCode -ne 0) {
+              Get-Content $log -Tail 100
+              throw "MSI $label failed or requested a reboot"
+            }
+          }
+
+          function Wait-ForMetrik($path, $label) {
+            for ($i = 0; $i -lt 60; $i++) {
+              $app = Get-Process metrik -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -eq $path } | Select-Object -First 1
+              if ($app) { return $app }
+              Start-Sleep -Seconds 1
+            }
+            throw "Metrik did not start after $label"
+          }
+
+          function Assert-MetrikVersion($expected) {
+            $roots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+              'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*')
+            $registrations = Get-ItemProperty $roots -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -eq 'Metrik' -and $_.WindowsInstaller -eq 1 }
+            if (@($registrations).Count -ne 1 -or $registrations.DisplayVersion -ne $expected) {
+              throw "Unexpected MSI registrations: $($registrations.DisplayVersion -join ', ')"
+            }
+          }
+
+          Install-MetrikMsi $baseline 'baseline' $false
+          Assert-MetrikVersion '1.5.0'
+          $exe = Join-Path $env:ProgramFiles 'Metrik\metrik.exe'
+          if (!(Test-Path -LiteralPath $exe)) { throw "Installed binary missing: $exe" }
+          $baselineHash = (Get-FileHash -LiteralPath $exe).Hash
+          Start-Process -FilePath $exe
+          $oldApp = Wait-ForMetrik $exe 'baseline launch'
+          $db = Join-Path $env:LOCALAPPDATA 'app.metrik.desktop\metrik.sqlite3'
+          for ($i = 0; $i -lt 30 -and !(Test-Path -LiteralPath $db); $i++) { Start-Sleep -Seconds 1 }
+          if (!(Test-Path -LiteralPath $db)) { throw "Baseline app did not create its normal ledger" }
+          if (!$oldApp.WaitForInputIdle(30000)) { throw 'Baseline app did not reach its message loop' }
+          python -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('INSERT INTO app_setting (key,value) VALUES (?,?)',('msi_smoke_marker','preserve')); c.commit()" $db
+          if ($LASTEXITCODE -ne 0) { throw 'Could not write the baseline ledger marker' }
+          Stop-Process -Id $oldApp.Id
+          $oldApp.WaitForExit()
+
+          Install-MetrikMsi $candidate 'upgrade' $true
+          Assert-MetrikVersion '1.6.0'
+          if ((Get-FileHash -LiteralPath $exe).Hash -eq $baselineHash) { throw 'Baseline executable survived the upgrade' }
+          $newApp = Wait-ForMetrik $exe 'MSI auto-launch'
+          if (!$newApp.WaitForInputIdle(30000)) { throw 'Updated app did not reach its message loop' }
+          python -c "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); assert c.execute('PRAGMA quick_check').fetchone()==('ok',); assert c.execute('SELECT value FROM app_setting WHERE key=?',('msi_smoke_marker',)).fetchone()==('preserve',)" $db
+          if ($LASTEXITCODE -ne 0) { throw 'Updated ledger failed integrity or persistence check' }
+          if ((Get-CimInstance Win32_OperatingSystem).LastBootUpTime -ne $boot) { throw 'Runner restarted during MSI test' }
+          Write-Host 'MSI upgraded 1.5.0 to 1.6.0, auto-launched the new binary, and preserved the ledger without a reboot.'
