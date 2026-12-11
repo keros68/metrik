@@ -144,46 +144,19 @@ pub trait QuotaProvider: Send + Sync {
 /// adapter 每次快照都重建，故缓存不能放 provider 里，必须由调用方跨快照持有。
 pub type QuotaCache = Mutex<HashMap<&'static str, (Instant, String, Vec<QuotaSample>)>>;
 
-// Only a digest is stored locally; raw account identifiers stay in their source.
-fn account_scope(adapter: &str) -> String {
-    if adapter == "deepseek" {
-        return match coding_quota::read_deepseek_key() {
-            Ok(Some(key)) => crate::domain::stable_hash(&key),
-            Ok(None) => "automatic".into(),
-            Err(_) => "unreadable".into(),
-        };
-    }
-    let home = dirs::home_dir().unwrap_or_default();
-    let (path, pointers) = match adapter {
-        "codex" => (
-            std::env::var_os("CODEX_HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| home.join(".codex"))
-                .join("auth.json"),
-            vec!["/tokens/account_id", "/OPENAI_API_KEY"],
-        ),
-        "claude" => {
-            if let Ok(token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
-                if !token.trim().is_empty() {
-                    return crate::domain::stable_hash(&token);
-                }
-            }
-            let path = std::env::var_os("CLAUDE_CONFIG_DIR")
-                .map(|dir| std::path::PathBuf::from(dir).join(".claude.json"))
-                .unwrap_or_else(|| home.join(".claude.json"));
-            (
-                path,
-                vec![
-                    "/oauthAccount/accountUuid",
-                    "/oauthAccount/organizationUuid",
-                ],
-            )
-        }
-        _ => return "default".into(),
+const UNREADABLE_ACCOUNT_SCOPE: &str = "unreadable";
+
+fn account_scope_from_file(path: &std::path::Path, pointers: &[&str]) -> String {
+    let value = match crate::local_file::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(parsed) => Some(parsed),
+            // 已存在配置文件的任何 JSON 解析失败（包括 O_TRUNC 非原子重写瞬间的 0 字节/空白中间态）
+            // 均视为暂时不可读，避免把截断重写误判为退出登录删掉快照。
+            Err(_) => return UNREADABLE_ACCOUNT_SCOPE.into(),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return UNREADABLE_ACCOUNT_SCOPE.into(),
     };
-    let value = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
     let identity: Vec<_> = pointers
         .iter()
         .filter_map(|pointer| {
@@ -197,9 +170,55 @@ fn account_scope(adapter: &str) -> String {
     crate::domain::stable_hash(&serde_json::to_string(&identity).unwrap_or_default())
 }
 
+// Only a digest is stored locally; raw account identifiers stay in their source.
+fn account_scope(adapter: &str) -> String {
+    if adapter == "deepseek" {
+        return match coding_quota::read_deepseek_key() {
+            Ok(Some(key)) => crate::domain::stable_hash(&key),
+            Ok(None) => "automatic".into(),
+            Err(_) => UNREADABLE_ACCOUNT_SCOPE.into(),
+        };
+    }
+    let home = dirs::home_dir().unwrap_or_default();
+    let (path, pointers): (std::path::PathBuf, &[&str]) = match adapter {
+        "codex" => (
+            std::env::var_os("CODEX_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| home.join(".codex"))
+                .join("auth.json"),
+            &["/tokens/account_id", "/OPENAI_API_KEY"],
+        ),
+        "claude" => {
+            if let Ok(token) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
+                if !token.trim().is_empty() {
+                    return crate::domain::stable_hash(&token);
+                }
+            }
+            let path = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(|dir| std::path::PathBuf::from(dir).join(".claude.json"))
+                .unwrap_or_else(|| home.join(".claude.json"));
+            (
+                path,
+                &[
+                    "/oauthAccount/accountUuid",
+                    "/oauthAccount/organizationUuid",
+                ],
+            )
+        }
+        _ => return "default".into(),
+    };
+    account_scope_from_file(&path, pointers)
+}
+
 fn accept_scope(connection: &Connection, adapter: &str, scope: &str) -> Result<i64> {
     let key = format!("quota_scope_{adapter}");
     let since_key = format!("quota_scope_since_{adapter}");
+    // 凭据文件暂时不可读时保留既有作用域与已落库额度，不能把读取错误误判成切换账号删掉快照。
+    if scope == UNREADABLE_ACCOUNT_SCOPE {
+        return Ok(storage::get_app_setting(connection, &since_key)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0));
+    }
     let previous = storage::get_app_setting(connection, &key)?;
     if previous.as_deref() != Some(scope) {
         let tx = connection.unchecked_transaction()?;
@@ -427,7 +446,8 @@ impl QuotaProvider for CursorQuota {
     }
 
     fn is_available(&self, env: &ProviderEnv) -> bool {
-        env.flag(adapters::CURSOR_USAGE_SETTING_KEY) && adapters::cursor_state_db().exists()
+        env.flag(adapters::CURSOR_USAGE_SETTING_KEY)
+            && crate::local_file::path_exists(&adapters::cursor_state_db())
     }
 
     fn fetch(&self, timeout: Duration) -> Result<Vec<QuotaSample>> {
@@ -445,18 +465,36 @@ pub fn refresh_all(
     selection: &CollectionSelection,
 ) -> Result<()> {
     let providers = registry();
+    refresh_all_with(
+        connection,
+        cache,
+        &providers,
+        force,
+        selection,
+        account_scope,
+    )
+}
+
+fn refresh_all_with(
+    connection: &Connection,
+    cache: &QuotaCache,
+    providers: &[Box<dyn QuotaProvider>],
+    force: bool,
+    selection: &CollectionSelection,
+    scope_of: impl Fn(&str) -> String,
+) -> Result<()> {
     let env = ProviderEnv::load(connection)?;
     let mut prepared = Vec::with_capacity(providers.len());
     if let Ok(mut guard) = cache.lock() {
         guard.retain(|id, _| selection.refreshes_quota(id));
     }
 
-    for provider in &providers {
+    for provider in providers {
         let provider = provider.as_ref();
         if !selection.refreshes_quota(provider.adapter_id()) {
             continue;
         }
-        let scope = account_scope(provider.adapter_id());
+        let scope = scope_of(provider.adapter_id());
         let since = if matches!(provider.adapter_id(), "codex" | "claude" | "deepseek") {
             accept_scope(connection, provider.adapter_id(), &scope)?
         } else {
@@ -468,10 +506,12 @@ pub fn refresh_all(
                 rusqlite::params![provider.adapter_id(), since],
             )?;
         }
-        let available = provider.is_available(&env);
+        // 账号身份文件存在却不可读时，无法核实当前登录归属：不发起请求，也不让独立备选源覆盖原账号快照。
+        let available = scope != UNREADABLE_ACCOUNT_SCOPE && provider.is_available(&env);
         let cache_scope = format!("{scope}:{available}");
         prepared.push((provider, scope, since, available, cache_scope));
     }
+    let pre_fetch_env = ProviderEnv::load(connection)?;
 
     let outcomes: Vec<QuotaOutcome> = std::thread::scope(|thread_scope| {
         let mut handles = Vec::with_capacity(prepared.len());
@@ -501,17 +541,23 @@ pub fn refresh_all(
     });
 
     let post_env = ProviderEnv::load(connection)?;
-    let settings_changed = post_env.settings != env.settings;
+    let settings_changed = post_env.settings != pre_fetch_env.settings;
 
     for ((provider, scope, since, _, _), outcome) in prepared.into_iter().zip(outcomes) {
+        if scope == UNREADABLE_ACCOUNT_SCOPE {
+            if let Ok(mut guard) = cache.lock() {
+                guard.remove(provider.adapter_id());
+            }
+            continue;
+        }
         let mut samples = outcome.samples;
         if samples.is_empty() {
             samples = provider.fallback();
         }
         samples.retain(|sample| sample.collected_at_ms >= since);
         // Reject a request that outlived an account switch or settings edit.
-        let current_scope = account_scope(provider.adapter_id());
-        if current_scope != scope || settings_changed {
+        let current_scope = scope_of(provider.adapter_id());
+        if current_scope != scope || current_scope == UNREADABLE_ACCOUNT_SCOPE || settings_changed {
             if current_scope != scope {
                 accept_scope(connection, provider.adapter_id(), &current_scope)?;
             }
@@ -1148,5 +1194,153 @@ mod tests {
             assert!(ha.join().unwrap().failure.is_none());
             assert!(hb.join().unwrap().failure.is_none());
         });
+    }
+
+    #[test]
+    fn unreadable_account_scope_retains_existing_quota_snapshots() {
+        use rusqlite::OptionalExtension;
+
+        struct FallbackClaudeProvider {
+            sample_percent: f64,
+            collected_at_ms: i64,
+        }
+        impl QuotaProvider for FallbackClaudeProvider {
+            fn adapter_id(&self) -> &'static str {
+                "claude"
+            }
+            fn policy(&self) -> QuotaPolicy {
+                QuotaPolicy::new(60, 240, 4)
+            }
+            fn fetch(&self, _timeout: Duration) -> Result<Vec<QuotaSample>> {
+                Ok(Vec::new())
+            }
+            fn fallback(&self) -> Vec<QuotaSample> {
+                vec![QuotaSample {
+                    adapter_id: "claude",
+                    window_key: "five_hour".into(),
+                    remaining_percent: self.sample_percent,
+                    resets_at_ms: Some(self.collected_at_ms + 3_600_000),
+                    collected_at_ms: self.collected_at_ms,
+                    source_label: "statusLine 钩子".into(),
+                    quality: "official_snapshot",
+                }]
+            }
+        }
+
+        let fixture = AntigravityFixture::new();
+        let config_path = fixture.0.join(".claude.json");
+        let pointers = ["/oauthAccount/accountUuid"];
+
+        // 文件不存在与合法空对象代表未登录；0 字节截断、纯空白与半截 JSON 代表重写中间态（unreadable）。
+        let empty_scope = crate::domain::stable_hash("[]");
+        assert_eq!(
+            account_scope_from_file(&config_path, &pointers),
+            empty_scope
+        );
+        std::fs::write(&config_path, b"").unwrap();
+        assert_eq!(
+            account_scope_from_file(&config_path, &pointers),
+            UNREADABLE_ACCOUNT_SCOPE
+        );
+        std::fs::write(&config_path, b"  \n\t ").unwrap();
+        assert_eq!(
+            account_scope_from_file(&config_path, &pointers),
+            UNREADABLE_ACCOUNT_SCOPE
+        );
+        std::fs::write(&config_path, br#"{"oauthAccount":"#).unwrap();
+        assert_eq!(
+            account_scope_from_file(&config_path, &pointers),
+            UNREADABLE_ACCOUNT_SCOPE
+        );
+        std::fs::write(&config_path, b"{}").unwrap();
+        assert_eq!(
+            account_scope_from_file(&config_path, &pointers),
+            empty_scope
+        );
+        std::fs::write(
+            &config_path,
+            br#"{"oauthAccount":{"accountUuid":"acct-a"}}"#,
+        )
+        .unwrap();
+        let acct_a_scope = account_scope_from_file(&config_path, &pointers);
+        assert_ne!(acct_a_scope, empty_scope);
+        assert_ne!(acct_a_scope, UNREADABLE_ACCOUNT_SCOPE);
+
+        let connection = storage::open_database(&fixture.database()).unwrap();
+        let cache: QuotaCache = Mutex::new(HashMap::new());
+        let selection = CollectionSelection::from_ids(["claude"]);
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let providers_a: Vec<Box<dyn QuotaProvider>> = vec![Box::new(FallbackClaudeProvider {
+            sample_percent: 81.0,
+            collected_at_ms: now,
+        })];
+        refresh_all_with(&connection, &cache, &providers_a, true, &selection, |_| {
+            acct_a_scope.clone()
+        })
+        .unwrap();
+
+        let stored_percent = |conn: &Connection| -> Option<f64> {
+            conn.query_row(
+                "SELECT remaining_percent FROM quota_snapshot WHERE adapter_id = 'claude'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(stored_percent(&connection), Some(81.0));
+
+        // 账号身份文件被截断为 0 字节（unreadable）期间，即使独立 statusLine 备选源有新样本，
+        // 也不得清空或覆盖原账号 acct-a 的 81.0% 快照。
+        std::fs::write(&config_path, b"").unwrap();
+        let providers_unverified: Vec<Box<dyn QuotaProvider>> =
+            vec![Box::new(FallbackClaudeProvider {
+                sample_percent: 19.0,
+                collected_at_ms: now + 1_000,
+            })];
+        refresh_all_with(
+            &connection,
+            &cache,
+            &providers_unverified,
+            true,
+            &selection,
+            |_| account_scope_from_file(&config_path, &pointers),
+        )
+        .unwrap();
+        assert_eq!(stored_percent(&connection), Some(81.0));
+
+        // 请求发起前可读、返回后变成 unreadable（飞行中截断重写）同样不得覆盖原账号快照。
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        refresh_all_with(
+            &connection,
+            &cache,
+            &providers_unverified,
+            true,
+            &selection,
+            |_| {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    acct_a_scope.clone()
+                } else {
+                    UNREADABLE_ACCOUNT_SCOPE.into()
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(stored_percent(&connection), Some(81.0));
+
+        // 真实切换到另一账号 acct-b 后，旧快照被替换。
+        std::fs::write(
+            &config_path,
+            br#"{"oauthAccount":{"accountUuid":"acct-b"}}"#,
+        )
+        .unwrap();
+        accept_scope(
+            &connection,
+            "claude",
+            &account_scope_from_file(&config_path, &pointers),
+        )
+        .unwrap();
+        assert_eq!(stored_percent(&connection), None);
     }
 }

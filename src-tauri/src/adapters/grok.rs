@@ -22,7 +22,6 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -114,7 +113,7 @@ pub fn grok_home() -> PathBuf {
 
 /// 安装探针 / 配额是否值得尝试：家目录存在即可（不必有 sessions）。
 pub fn grok_home_exists() -> bool {
-    grok_home().exists()
+    crate::local_file::path_exists(&grok_home())
 }
 
 impl AgentAdapter for GrokAdapter {
@@ -310,7 +309,7 @@ fn load_summary(session_dir: Option<&Path>) -> Option<SummaryFile> {
 /// 正常远小于此）。
 pub fn fetch_grok_quota_snapshot(root: &Path) -> Result<Vec<QuotaSample>> {
     let path = root.join("logs").join("unified.jsonl");
-    if !path.exists() {
+    if !crate::local_file::path_exists(&path) {
         anyhow::bail!("未找到 Grok 用量日志（~/.grok/logs/unified.jsonl）；先运行过 grok 会话后才会有配额快照");
     }
 
@@ -406,8 +405,8 @@ struct LogQuota {
 
 /// 读文件末尾最多 `max_bytes`，避免 unified.jsonl 增长后全量扫描。
 fn read_file_tail(path: &Path, max_bytes: u64) -> Result<String> {
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut file = crate::local_file::open_file(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
     let len = file.metadata()?.len();
     if len > max_bytes {
         file.seek(SeekFrom::Start(len - max_bytes))?;
@@ -428,6 +427,7 @@ fn read_file_tail(path: &Path, max_bytes: u64) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
 
     fn write_temp(name: &str, body: &str) -> PathBuf {

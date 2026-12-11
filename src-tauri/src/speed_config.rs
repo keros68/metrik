@@ -57,7 +57,7 @@ enum FileStamp {
 
 impl FileStamp {
     fn of(path: &Path) -> Self {
-        match fs::metadata(path) {
+        match crate::local_file::metadata(path) {
             Ok(meta) if meta.is_file() => Self::Present {
                 len: meta.len(),
                 modified: meta.modified().ok(),
@@ -832,12 +832,17 @@ fn resolved_path(path: &Path) -> Result<PathBuf> {
     let mut ancestor = absolute.as_path();
     let mut missing = Vec::new();
     loop {
-        match fs::symlink_metadata(ancestor) {
+        match crate::local_file::mutate_with_owned_junction_fallback(ancestor, |resolved| {
+            fs::symlink_metadata(resolved)
+        }) {
             Ok(_) => {
                 // Resolve existing parent symlinks as well as the client file.
                 // New and existing Windows paths then use the same extended
                 // absolute representation in the ownership journal.
-                let mut resolved = fs::canonicalize(ancestor)
+                let mut resolved =
+                    crate::local_file::mutate_with_owned_junction_fallback(ancestor, |resolved| {
+                        fs::canonicalize(resolved)
+                    })
                     .map_err(|_| anyhow!("Cannot resolve timing client settings"))?;
                 for component in missing.into_iter().rev() {
                     resolved.push(component);
@@ -860,7 +865,7 @@ fn resolved_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn read_optional(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
-    match fs::metadata(path) {
+    match crate::local_file::metadata(path) {
         Ok(metadata) if !metadata.is_file() || metadata.len() > limit as u64 => {
             bail!("Timing configuration file is unavailable or too large");
         }
@@ -868,7 +873,8 @@ fn read_optional(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => bail!("Cannot read timing configuration file"),
     }
-    let bytes = fs::read(path).map_err(|_| anyhow!("Cannot read timing configuration file"))?;
+    let bytes = crate::local_file::read(path)
+        .map_err(|_| anyhow!("Cannot read timing configuration file"))?;
     if bytes.len() > limit {
         bail!("Timing configuration file is too large");
     }

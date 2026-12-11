@@ -262,12 +262,12 @@ fn git_root(raw: &str) -> Option<String> {
 
 fn git_root_uncached(raw: &str) -> Option<String> {
     let start = PathBuf::from(raw);
-    if !start.is_dir() {
+    if !crate::local_file::is_dir(&start) {
         return None;
     }
     let mut current: &Path = &start;
     loop {
-        if current.join(".git").exists() {
+        if crate::local_file::path_exists(&current.join(".git")) {
             return normalize_project_path(&current.to_string_lossy());
         }
         current = current.parent()?;

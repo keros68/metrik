@@ -177,7 +177,7 @@ impl WorkbuddyAdapter {
                 home.join(".codebuddy").join("projects"),
                 home.join(".workbuddy").join("projects"),
             ],
-            legacy_db: legacy_db.exists().then_some(legacy_db),
+            legacy_db: crate::local_file::path_exists(&legacy_db).then_some(legacy_db),
         }
     }
 

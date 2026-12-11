@@ -172,17 +172,17 @@ pub fn configure(connection: &mut Connection, directory: Option<String>) -> Resu
                     "The sync folder must be an absolute path"
                 ));
             }
-            if !dir.is_dir() {
+            if !crate::local_file::is_dir(&dir) {
                 bail!(crate::i18n::tr!(
                     "同步目录不存在或不是文件夹",
                     "The sync folder does not exist or is not a folder"
                 ));
             }
             let probe = dir.join(format!(".metrik-probe-{}", std::process::id()));
-            std::fs::write(&probe, b"metrik").with_context(|| {
+            crate::local_file::write(&probe, b"metrik").with_context(|| {
                 crate::i18n::tr!("同步目录不可写入", "The sync folder is not writable")
             })?;
-            let _ = std::fs::remove_file(&probe);
+            let _ = crate::local_file::remove_file(&probe);
             set_setting(connection, SETTING_SYNC_DIR, &dir.to_string_lossy())?;
             delete_setting(connection, SETTING_LAST_EXPORT_MS)?;
             delete_setting(connection, SETTING_LAST_ERROR)?;
@@ -191,7 +191,7 @@ pub fn configure(connection: &mut Connection, directory: Option<String>) -> Resu
         None => {
             let (device_id, _) = device_identity(connection)?;
             if let Some(dir) = sync_directory(connection)? {
-                let _ = std::fs::remove_file(dir.join(export_file_name(&device_id)));
+                let _ = crate::local_file::remove_file(&dir.join(export_file_name(&device_id)));
             }
             let transaction = connection.transaction()?;
             transaction.execute_batch(
@@ -225,7 +225,7 @@ pub fn remove_device(connection: &mut Connection, device_id: &str) -> Result<Syn
     }
 
     if let Some(dir) = sync_directory(connection)? {
-        let _ = std::fs::remove_file(dir.join(export_file_name(device_id)));
+        let _ = crate::local_file::remove_file(&dir.join(export_file_name(device_id)));
     }
 
     let transaction = connection.transaction()?;
@@ -392,37 +392,27 @@ fn export_local_events(connection: &Connection, dir: &Path, now_ms: i64) -> Resu
         events,
     })?;
     let target = dir.join(export_file_name(&device_id));
-    let staged = dir.join(format!(
-        ".{}.tmp-{}",
-        export_file_name(&device_id),
-        std::process::id()
-    ));
-    std::fs::write(&staged, payload)
-        .with_context(|| format!("failed to stage sync export {}", staged.display()))?;
-    let installed = std::fs::rename(&staged, &target);
-    if installed.is_err() {
-        let _ = std::fs::remove_file(&staged);
-    }
-    installed.with_context(|| format!("failed to install sync export {}", target.display()))
+    crate::statusline::write_atomically(&target, payload.as_bytes())
+        .with_context(|| format!("failed to install sync export {}", target.display()))
 }
 
 /// 返回未能读取或解析的设备导出文件数；目录本身读不了才是错误。
 fn import_remote_files(connection: &mut Connection, dir: &Path, now_ms: i64) -> Result<usize> {
     let (own_device_id, _) = device_identity(connection)?;
     let mut failures = 0_usize;
-    let entries = std::fs::read_dir(dir)
+    let entries = crate::local_file::read_dir(dir)
         .with_context(|| format!("failed to read sync directory {}", dir.display()))?;
 
     for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
             continue;
         };
         if !name.starts_with("metrik-usage-") || !name.ends_with(".json") {
             continue;
-        }
-        if path
-            .metadata()
+        };
+        let path = dir.join(&file_name);
+        if crate::local_file::metadata(&path)
             .map(|meta| meta.len() > MAX_IMPORT_FILE_BYTES)
             .unwrap_or(true)
         {
@@ -444,7 +434,7 @@ fn import_one_file(
     own_device_id: &str,
     now_ms: i64,
 ) -> Result<()> {
-    let raw = std::fs::read_to_string(path)?;
+    let raw = crate::local_file::read_to_string(path)?;
     let file: ExportFile = serde_json::from_str(&raw)?;
     if file.version != EXPORT_FORMAT_VERSION {
         bail!("unsupported sync export version {}", file.version);

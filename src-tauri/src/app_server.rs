@@ -18,7 +18,7 @@ pub fn codex_may_be_signed_in() -> bool {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
-        .is_some_and(|home| home.is_dir())
+        .is_some_and(|home| crate::local_file::is_dir(&home))
 }
 
 pub fn read_codex_quota(timeout: Duration) -> Result<Vec<QuotaSample>> {
@@ -173,11 +173,19 @@ const CODEX_PROBE_OVERRIDES: [&str; 2] = ["-c", "features.plugins=false"];
 fn codex_app_server_command() -> Command {
     #[cfg(windows)]
     {
-        let explicit = std::env::var_os("CODEX_BINARY").map(PathBuf::from);
+        let explicit = std::env::var_os("CODEX_BINARY")
+            .map(PathBuf::from)
+            .map(|path| crate::local_file::resolve_owned_accessible_path(&path).into_owned());
         let npm_script = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .map(|root| root.join("npm").join("codex.cmd"))
-            .filter(|path| path.exists());
+            .and_then(|path| {
+                let resolved = crate::local_file::resolve_owned_accessible_path(&path);
+                resolved
+                    .try_exists()
+                    .unwrap_or(false)
+                    .then(|| resolved.into_owned())
+            });
         let script = explicit
             .or(npm_script)
             .unwrap_or_else(|| PathBuf::from("codex"));
@@ -189,6 +197,15 @@ fn codex_app_server_command() -> Command {
             // stdio is the default transport across Codex CLI versions. Newer
             // releases removed the old `--stdio` compatibility flag entirely.
             .arg("app-server");
+        if let Some(codex_home) = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
+        {
+            let resolved = crate::local_file::resolve_owned_accessible_path(&codex_home);
+            if resolved.as_ref() != codex_home.as_path() {
+                command.env("CODEX_HOME", resolved.as_os_str());
+            }
+        }
         command
     }
 

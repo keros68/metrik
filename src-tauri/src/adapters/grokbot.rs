@@ -62,17 +62,17 @@ pub struct GrokBotQuotaStatus {
 }
 
 pub fn quota_status(enabled: bool) -> GrokBotQuotaStatus {
-    let text = std::fs::read_to_string(secrets_path()).ok();
+    let text = crate::local_file::read_to_string(&secrets_path()).ok();
     GrokBotQuotaStatus {
         enabled,
-        installed: grokbot_data_dir().exists(),
+        installed: crate::local_file::path_exists(&grokbot_data_dir()),
         signed_in: text.as_deref().and_then(parse_sand_secrets).is_some(),
     }
 }
 
 /// `sand-secrets.json` 里有 active 账号且带 token 即视为已登录。
 pub fn signed_in() -> bool {
-    std::fs::read_to_string(secrets_path())
+    crate::local_file::read_to_string(&secrets_path())
         .ok()
         .as_deref()
         .and_then(parse_sand_secrets)
@@ -82,7 +82,7 @@ pub fn signed_in() -> bool {
 /// 一次额度拉取。调用方负责开关判断；没有凭据、解不开密文或被服务端
 /// 拒绝时如实报错，返回空窗口或零值都不允许。
 pub fn fetch_quota(timeout: Duration) -> Result<Vec<QuotaSample>> {
-    let secrets_text = std::fs::read_to_string(secrets_path())
+    let secrets_text = crate::local_file::read_to_string(&secrets_path())
         .with_context(|| format!("无法读取 {SECRETS_FILE}（Grok Bot 未安装或未登录？）"))?;
     let secrets = parse_sand_secrets(&secrets_text)
         .context("Grok Bot 凭据文件里没有可用的 Cursor 账号，先在 Grok Bot 里登录")?;
@@ -202,7 +202,7 @@ fn decrypt_v10(key: &[u8; 32], encoded: &str) -> Result<String> {
 fn derive_aes_key() -> Result<[u8; 32]> {
     #[cfg(windows)]
     {
-        let text = std::fs::read_to_string(grokbot_data_dir().join(LOCAL_STATE_FILE))
+        let text = crate::local_file::read_to_string(&grokbot_data_dir().join(LOCAL_STATE_FILE))
             .context("无法读取 Grok Bot 的 Local State（Chromium 加密密钥所在文件）")?;
         let encrypted = parse_local_state_key(&text)
             .context("Local State 里没有 os_crypt 加密密钥（Grok Bot 版本变化？）");

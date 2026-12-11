@@ -37,7 +37,7 @@ use crate::domain::{
 use crate::i18n::tr;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use rusqlite::{types::Value as SqlValue, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{types::Value as SqlValue, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -144,7 +144,7 @@ impl AgentAdapter for CursorAdapter {
     }
 
     fn discover(&self, cutoff_ms: i64) -> Vec<SourceCandidate> {
-        if !self.enabled || !self.state_db.exists() {
+        if !self.enabled || !crate::local_file::path_exists(&self.state_db) {
             return Vec::new();
         }
         self.day_candidates(cutoff_ms, now_ms())
@@ -235,7 +235,7 @@ impl AgentAdapter for CursorAdapter {
     }
 
     fn coverage_gaps(&self) -> Vec<String> {
-        if !self.enabled || !self.state_db.exists() {
+        if !self.enabled || !crate::local_file::path_exists(&self.state_db) {
             return Vec::new();
         }
         match read_session(&self.state_db) {
@@ -274,7 +274,7 @@ pub struct CursorUsageStatus {
 
 pub fn usage_status(enabled: bool) -> CursorUsageStatus {
     let state_db = cursor_state_db();
-    let installed = state_db.exists();
+    let installed = crate::local_file::path_exists(&state_db);
     let session = installed.then(|| read_session(&state_db).ok()).flatten();
     let (signed_in, expired) = match session {
         Some(SessionState::Usable(session)) => {
@@ -391,11 +391,8 @@ enum SessionState {
 }
 
 fn read_session(state_db: &Path) -> Result<SessionState> {
-    let connection = Connection::open_with_flags(
-        state_db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("failed to open {}", state_db.display()))?;
+    let connection = super::open_usage_database(state_db)
+        .with_context(|| format!("failed to open {}", state_db.display()))?;
     // 不用 immutable：Cursor 开着 WAL，刚写入的会话可能还在 -wal 里。
     connection.pragma_update(None, "busy_timeout", 500_i64)?;
     let raw: Option<SqlValue> = connection
@@ -805,6 +802,7 @@ fn json_f64(value: Option<&Value>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use serde_json::json;
     use std::fs;
 
