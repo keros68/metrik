@@ -42,10 +42,12 @@ pub(crate) enum Site {
     /// macOS WidgetKit 快照发布与刷新 helper。
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     MacosWidgetHelper,
+    /// 用户在设置中显式触发 `agy usage --json` 按需查询官方配额（不在自动刷新路径上）。
+    AntigravityCliUsage,
 }
 
 impl Site {
-    const COUNT: usize = 7;
+    const COUNT: usize = 8;
 
     fn index(self) -> usize {
         self as usize
@@ -67,6 +69,7 @@ pub(crate) fn spawned_on_this_thread() -> Vec<(Site, u32)> {
         Site::ClaudeStatuslineDelegate,
         Site::MacosKeychain,
         Site::MacosWidgetHelper,
+        Site::AntigravityCliUsage,
     ];
     let counts = SPAWNED.with(Cell::get);
     ALL.into_iter()

@@ -383,6 +383,33 @@ pub(crate) fn refresh_antigravity_quota_from(
     report
 }
 
+/// 将按需 `agy usage --json` 查询到的官方窗口写入账本；若账本已有更新的快照则保留较新记录。
+pub fn import_antigravity_cli_usage(
+    database_path: &Path,
+    samples: &[QuotaSample],
+) -> Result<crate::antigravity_hook::AntigravityCliUsageResult> {
+    let snapshot_at_ms = samples
+        .first()
+        .map(|sample| sample.collected_at_ms)
+        .filter(|time| *time > 0)
+        .context("missing Antigravity CLI usage timestamp")?;
+    let mut connection = storage::open_database(database_path)?;
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (imported, count) = antigravity_ledger_revision(&tx)?;
+    if let Some(existing_ms) = imported.filter(|time| *time > snapshot_at_ms) {
+        return Ok(crate::antigravity_hook::AntigravityCliUsageResult {
+            imported_at_ms: existing_ms,
+            window_count: count,
+        });
+    }
+    write_samples(&tx, "antigravity", samples)?;
+    tx.commit()?;
+    Ok(crate::antigravity_hook::AntigravityCliUsageResult {
+        imported_at_ms: snapshot_at_ms,
+        window_count: samples.len(),
+    })
+}
+
 /// Grok Build：本地统一日志里的 credits 快照（非网络 live）。
 /// 日志由 Grok CLI 在会话中自行写入；Metrik 只读尾部，不碰 OAuth。
 struct GrokQuota;
@@ -550,8 +577,10 @@ fn refresh_all_with(
             }
             continue;
         }
+        let primary_succeeded = outcome.failure.is_none() && !outcome.samples.is_empty();
+        let used_fallback = outcome.samples.is_empty();
         let mut samples = outcome.samples;
-        if samples.is_empty() {
+        if used_fallback {
             samples = provider.fallback();
         }
         samples.retain(|sample| sample.collected_at_ms >= since);
@@ -568,11 +597,22 @@ fn refresh_all_with(
         }
         match &outcome.failure {
             Some(failure) => provider.record_failure(connection, &failure.error)?,
-            None if !samples.is_empty() => provider.clear_failure(connection)?,
+            None if primary_succeeded => provider.clear_failure(connection)?,
             None => {}
         }
         if samples.is_empty() {
             continue;
+        }
+        if used_fallback {
+            let existing_latest: Option<i64> = connection.query_row(
+                "SELECT MAX(collected_at_ms) FROM quota_snapshot WHERE adapter_id = ?1",
+                [provider.adapter_id()],
+                |row| row.get(0),
+            )?;
+            let fallback_latest = samples.iter().map(|sample| sample.collected_at_ms).max();
+            if existing_latest > fallback_latest {
+                continue;
+            }
         }
         replace_samples(connection, provider.adapter_id(), &samples)?;
     }
@@ -1342,5 +1382,179 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stored_percent(&connection), None);
+    }
+
+    #[test]
+    fn empty_ttl_cache_and_older_fallback_preserve_failure_and_fresher_snapshot() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleClaudeProvider {
+            fail: AtomicBool,
+            live_at_ms: i64,
+            fallback_at_ms: i64,
+        }
+
+        impl QuotaProvider for ToggleClaudeProvider {
+            fn adapter_id(&self) -> &'static str {
+                "claude"
+            }
+            fn policy(&self) -> QuotaPolicy {
+                QuotaPolicy::new(300, 300, 1)
+            }
+            fn fetch(&self, _timeout: Duration) -> Result<Vec<QuotaSample>> {
+                if self.fail.load(Ordering::SeqCst) {
+                    Err(claude_oauth::OauthError::Rejected { status: 403 }.into())
+                } else {
+                    Ok(vec![QuotaSample {
+                        adapter_id: "claude",
+                        window_key: "five_hour".into(),
+                        remaining_percent: 64.0,
+                        resets_at_ms: Some(self.live_at_ms + 3_600_000),
+                        collected_at_ms: self.live_at_ms,
+                        source_label: claude_oauth::SOURCE_LABEL.into(),
+                        quality: "official_live",
+                    }])
+                }
+            }
+            fn fallback(&self) -> Vec<QuotaSample> {
+                vec![QuotaSample {
+                    adapter_id: "claude",
+                    window_key: "five_hour".into(),
+                    remaining_percent: 91.0,
+                    resets_at_ms: Some(self.fallback_at_ms + 3_600_000),
+                    collected_at_ms: self.fallback_at_ms,
+                    source_label: "statusLine 钩子".into(),
+                    quality: "official_snapshot",
+                }]
+            }
+            fn record_failure(&self, connection: &Connection, error: &anyhow::Error) -> Result<()> {
+                claude_oauth::record_error(connection, error)
+            }
+            fn clear_failure(&self, connection: &Connection) -> Result<()> {
+                claude_oauth::clear_failure(connection)
+            }
+        }
+
+        let fixture = AntigravityFixture::new();
+        let connection = storage::open_database(&fixture.database()).unwrap();
+        let cache: QuotaCache = Mutex::new(HashMap::new());
+        let selection = CollectionSelection::from_ids(["claude"]);
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let provider = ToggleClaudeProvider {
+            fail: AtomicBool::new(false),
+            live_at_ms: now + 10_000,
+            fallback_at_ms: now + 1_000,
+        };
+        let providers: Vec<Box<dyn QuotaProvider>> = vec![Box::new(provider)];
+
+        // 1. 先拿到一次较新的直连成功值（64%）。
+        refresh_all_with(&connection, &cache, &providers, true, &selection, |_| {
+            "acct-1".into()
+        })
+        .unwrap();
+        assert!(claude_oauth::last_failure(&connection).unwrap().is_none());
+
+        // 2. 随后直连返回 HTTP 403，而本地钩子文件比账本已有快照更旧：
+        // 必须保留 64% 的最后成功快照，不能被更旧的 91% 钩子文件倒退覆盖，且记录 403 失败。
+        let failing_providers: Vec<Box<dyn QuotaProvider>> = vec![Box::new(ToggleClaudeProvider {
+            fail: AtomicBool::new(true),
+            live_at_ms: now + 10_000,
+            fallback_at_ms: now + 1_000,
+        })];
+        refresh_all_with(
+            &connection,
+            &cache,
+            &failing_providers,
+            true,
+            &selection,
+            |_| "acct-1".into(),
+        )
+        .unwrap();
+        let (stored_pct, stored_source): (f64, String) = connection
+            .query_row(
+                "SELECT remaining_percent, source_label FROM quota_snapshot WHERE adapter_id = 'claude'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_pct, 64.0);
+        assert_eq!(stored_source, claude_oauth::SOURCE_LABEL);
+        assert!(claude_oauth::last_failure(&connection)
+            .unwrap()
+            .is_some_and(|f| f.message.contains("403")));
+
+        // 3. 下一轮自动刷新（force = false）命中 empty_ttl 空缓存哨兵且 fallback 非空时，
+        // 绝不能误调 clear_failure 抹掉刚才记录的 403 失败原因。
+        refresh_all_with(
+            &connection,
+            &cache,
+            &failing_providers,
+            false,
+            &selection,
+            |_| "acct-1".into(),
+        )
+        .unwrap();
+        assert!(
+            claude_oauth::last_failure(&connection)
+                .unwrap()
+                .is_some_and(|f| f.message.contains("403")),
+            "empty_ttl 命中时不得清空已记录的直连失败原因"
+        );
+    }
+
+    #[test]
+    fn on_demand_antigravity_cli_usage_is_preserved_over_older_hook_and_yields_to_newer_hook() {
+        use AntigravityQuotaRefreshStatus as Status;
+
+        let fixture = AntigravityFixture::new();
+        let path = fixture.database();
+        let hook = fixture.hook();
+        let base_time = 1_796_970_000_000_i64;
+
+        // 1. 先有较旧的 statusLine 钩子快照（75%）。
+        fixture.write(base_time, 75.0);
+        assert_eq!(
+            refresh_antigravity_quota_from(&path, true, &hook).status,
+            Status::Imported
+        );
+
+        // 2. 用户在纯桌面使用期间手动触发一次 `agy usage --json` 按需查询（48%）。
+        let cli_samples = crate::antigravity_hook::parse_cli_usage_samples(
+            br#"{"command":{"data":{"groups":[{"name":"Gemini","buckets":[{"id":"gemini-5h","name":"Gemini 5h","remaining_fraction":0.48},{"id":"gemini-weekly","name":"Gemini Weekly","remaining_fraction":0.48}]}]}}}"#,
+            base_time + 60_000,
+        )
+        .unwrap();
+        let imported = import_antigravity_cli_usage(&path, &cli_samples).unwrap();
+        assert_eq!(imported.imported_at_ms, base_time + 60_000);
+        assert_eq!(imported.window_count, 2);
+
+        // 3. 下一轮常规快照扫描到磁盘上仍是旧的 statusLine 文件时，不得用旧文件倒退覆盖按需查询结果。
+        let after_older_hook = refresh_antigravity_quota_from(&path, true, &hook);
+        assert_eq!(after_older_hook.status, Status::OlderSnapshot);
+        let connection = storage::open_database_read_only(&path).unwrap();
+        let (pct, source): (f64, String) = connection
+            .query_row(
+                "SELECT remaining_percent, source_label FROM quota_snapshot WHERE adapter_id = 'antigravity' AND window_key = 'gemini_5h'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!((pct - 48.0).abs() < 1e-9);
+        assert_eq!(source, crate::antigravity_hook::CLI_USAGE_SOURCE_LABEL);
+
+        // 4. 之后 CLI 钩子写出更新的快照时，自动推进并切回钩子来源。
+        fixture.write(base_time + 120_000, 91.0);
+        let after_newer_hook = refresh_antigravity_quota_from(&path, true, &hook);
+        assert_eq!(after_newer_hook.status, Status::Imported);
+        let (pct2, source2): (f64, String) = connection
+            .query_row(
+                "SELECT remaining_percent, source_label FROM quota_snapshot WHERE adapter_id = 'antigravity' AND window_key = 'gemini_5h'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!((pct2 - 91.0).abs() < 1e-9);
+        assert_eq!(source2, crate::antigravity_hook::SOURCE_LABEL);
     }
 }

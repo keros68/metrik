@@ -828,6 +828,13 @@ async function setAntigravityHook(enabled) {
   return invoke("set_antigravity_hook", { enabled });
 }
 
+async function refreshAntigravityCliQuota() {
+  if (!isDesktop()) {
+    throw new Error(t("浏览器演示模式不能调用本机 CLI"));
+  }
+  return invoke("refresh_antigravity_cli_quota");
+}
+
 async function getQoderCookieStatus() {
   if (!isDesktop()) {
     return { demo: true, configured: false, source: null, message: null };
@@ -941,6 +948,7 @@ export {
   setClaudeHook,
   getAntigravityHookStatus,
   setAntigravityHook,
+  refreshAntigravityCliQuota,
   getClaudeOauthStatus,
   setClaudeOauth,
   getCursorUsageStatus,

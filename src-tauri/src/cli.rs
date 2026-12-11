@@ -80,9 +80,9 @@ fn quota_json_document(connection: &rusqlite::Connection) -> Result<QuotaJsonDoc
         .map(|id| {
             // 单个 Agent 读不出来不该吞掉：契约上宁缺毋滥，整体失败并保留 stderr 说明。
             let windows = crate::engine::load_visible_agent_quota_windows(connection, id, now_ms)?;
-            // 只在确实没有可用窗口时才带原因，与桌面快照同语义。
-            let note = if *id == "claude" && !windows.iter().any(|w| w.view.available) {
-                crate::claude_oauth::last_failure(connection)?.map(|failure| failure.message)
+            let note = if *id == "claude" {
+                crate::engine::claude_quota_failure_note(connection, &windows)?
+                    .map(|failure| failure.message)
             } else {
                 None
             };
@@ -264,7 +264,30 @@ mod tests {
             .iter()
             .find(|agent| agent.id == "claude")
             .unwrap();
-        assert!(claude.note.is_none(), "有可用窗口时不再解释缺席");
+        assert!(
+            claude.note.is_none(),
+            "未开启直连且有可用窗口时不再解释缺席"
+        );
+
+        // 开启 OAuth 直连后若返回 403、账本仍保留陈旧状态栏快照，note 继续透出本次失败原因。
+        crate::storage::set_flag(&connection, crate::claude_oauth::SETTING_KEY, true).unwrap();
+        let forbidden =
+            anyhow::Error::from(crate::claude_oauth::OauthError::Rejected { status: 403 });
+        crate::claude_oauth::record_error(&connection, &forbidden).unwrap();
+        let document = quota_json_document(&connection).unwrap();
+        let claude = document
+            .agents
+            .iter()
+            .find(|agent| agent.id == "claude")
+            .unwrap();
+        assert!(
+            claude
+                .note
+                .as_deref()
+                .is_some_and(|text| text.contains("403")),
+            "开启直连后失败回退旧快照时应保留 403 原因: {:?}",
+            claude.note
+        );
     }
 
     #[test]

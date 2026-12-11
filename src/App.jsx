@@ -112,6 +112,7 @@ import {
   quotaEmptyCopy,
   quotaHasData,
   quotaProvenance,
+  quotaRefreshNote,
   snapshotIsPartial,
   stripCellData,
 } from "./quotaView.jsx";
@@ -448,12 +449,20 @@ function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widg
         {widgetAgents.filter((agentId) => AGENT_META[agentId]).map((agentId) => {
           const entry = agentQuotaFor(snapshot, agentId);
           const hasData = quotaHasData(entry);
-          const provenanceView = entry.windows?.find((window) => window.view.available)?.view;
+          const availableWindows = (entry.windows || []).filter((window) => window.view.available);
+          const provenanceView = availableWindows[0]?.view;
+          const mixedProvenance = availableWindows.length > 1 && availableWindows.some(
+            (window) =>
+              window.view.sourceLabel !== provenanceView.sourceLabel ||
+              window.view.stale !== provenanceView.stale ||
+              Math.abs((window.view.collectedAtMs || 0) - (provenanceView.collectedAtMs || 0)) >= 60_000,
+          );
+          const refreshNote = hasData ? quotaRefreshNote(entry) : "";
           return (
             <section className="quota-group" key={agentId}>
               <header>
                 <strong>{AGENT_META[agentId].label}</strong>
-                <small title={hasData ? undefined : entry.note || undefined}>
+                <small title={hasData ? quotaProvenance(provenanceView) : entry.note || undefined}>
                   {hasData ? quotaProvenance(provenanceView) : quotaEmptyCopy(entry, agentId)}
                 </small>
               </header>
@@ -465,8 +474,12 @@ function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widg
                     view={window.view}
                     windowKey={window.key}
                     accent={AGENT_META[agentId].accent}
+                    showMeta={mixedProvenance}
                   />
                 ))}
+              {refreshNote && (
+                <p className="quota-group-note">{refreshNote}</p>
+              )}
             </section>
           );
         })}

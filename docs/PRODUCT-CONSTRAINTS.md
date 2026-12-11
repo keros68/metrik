@@ -8,8 +8,14 @@ change.
 
 - Official quota, locally parsed usage, and estimated cost are different facts.
   Keep them visibly separate and never present an estimate as official billing.
-- Antigravity quota comes from the official CLI's `statusLine` payload. Desktop
-  and IDE conversation records provide token history.
+- Antigravity quota comes from the official CLI (`statusLine` hook snapshots by
+  default, plus an explicit user-triggered `agy usage --json` query in Settings
+  for Desktop-only sessions where no interactive CLI terminal is open). Because
+  `agy usage --json` exposes no account identifier, on-demand CLI readings are
+  labeled separately as `Antigravity CLI (agy usage)` rather than merged into an
+  assumed Desktop account identity, never run in background polling, and retain
+  the last successful snapshot on failure. Desktop and IDE conversation records
+  provide token history.
 - Antigravity's local quota import completes independently of other providers.
   Data sources shows the last import and usage scan results. Copyable diagnostics
   contain status, timestamps, and counts, with no source paths or account details.
@@ -98,6 +104,12 @@ change.
   uploads, or logs credentials. Local token expiry is only a hint; after opt-in,
   the server gets one chance to accept or reject it. Automatic reads use a
   five-minute freshness interval, while manual refresh still bypasses the TTL.
+  Settings separates local CLI sign-in credential detection from direct usage
+  endpoint status: HTTP 403 is reported as direct usage endpoint rejection
+  rather than missing sign-in, a failed refresh never downgrades a fresher
+  persisted snapshot to an older hook file or clears the recorded error during
+  empty-cache backoff, and quota cards surface each window's source, last
+  successful collection timestamp, and the latest direct refresh failure note.
 
 - Usage is grouped by project only from the working directory the source itself
   records (`cwd`, or the session-to-directory mapping the agent maintains). Never

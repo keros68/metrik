@@ -1,11 +1,18 @@
 import {
   entryBindingWindow,
+  formatQuotaAge,
+  formatQuotaCollectedAt,
   formatReset,
   isBalanceWindow,
   QUOTA_LOW_REMAINING,
+  quotaProvenance,
+  quotaRefreshNote,
+  quotaSourceName,
 } from "./quotaWindows.js";
 import { formatNumber, formatTime, t } from "./i18n.js";
 import { AGENT_META } from "./agentMeta.jsx";
+
+export { formatQuotaCollectedAt, quotaProvenance, quotaRefreshNote, quotaSourceName };
 
 /// 状态灯的含义：绿 = 数据正常，黄（呼吸）= 正在更新，红 = 读取失败。
 /// 灯本身只是装饰，含义必须悬浮可见，否则用户永远猜不到。
@@ -29,23 +36,6 @@ export function formatClock(isoString) {
   });
 }
 
-function formatQuotaAge(minutes) {
-  if (!Number.isFinite(minutes) || minutes < 1) return t("刚刚");
-  if (minutes < 60) return t("{count} 分钟前", { count: Math.round(minutes) });
-  if (minutes < 1440) return t("{count} 小时前", { count: Math.floor(minutes / 60) });
-  return t("{count} 天前", { count: Math.floor(minutes / 1440) });
-}
-
-export function quotaProvenance(quota) {
-  if (!quota.available) return t("暂无可靠来源");
-  if (quota.quality === "demo") return t("演示数据");
-    if (quota.resetExpired) return t("已重置 · 等待刷新");
-  if (quota.stale || quota.quality === "official_snapshot") {
-    return t("官方快照 · {age}", { age: formatQuotaAge(quota.ageMinutes) });
-  }
-  return t("官方 · 实时");
-}
-
 export function snapshotIsPartial(snapshot) {
   return snapshot.sources?.some((source) => source.quality === "partial") || false;
 }
@@ -55,6 +45,7 @@ export const UNAVAILABLE_QUOTA = {
   remainingPercent: 0,
   resetsInMinutes: null,
   ageMinutes: null,
+  collectedAtMs: null,
   stale: false,
   resetExpired: false,
   sourceLabel: "暂无可靠来源",
@@ -122,18 +113,26 @@ export function compactDisplayWindows(entry) {
 
 // 原生 title tooltip：逐窗口列出剩余与重置倒计时，并标注官方/快照/演示来源，
 // 让官方配额与本地解析用量始终可区分。
-export function compactQuotaTooltip(agentId, windows) {
-  if (!windows.length) return t("{agent}：暂无可靠来源", { agent: AGENT_META[agentId].label });
+export function compactQuotaTooltip(agentId, windows, note = null) {
+  if (!windows.length) {
+    const empty = t("{agent}：暂无可靠来源", { agent: AGENT_META[agentId].label });
+    return note ? `${empty}\n${t("本次刷新：{note}", { note })}` : empty;
+  }
   const lines = windows.map((window) => {
     const view = window.view;
     const label = window.label || shortWindowLabel(window.key);
-    if (view.resetExpired) return t("{label}：已重置，等待刷新", { label });
+    const provenance = quotaProvenance(view);
+    if (view.resetExpired) {
+      return view.collectedAtMs || quotaSourceName(view.sourceLabel)
+        ? t("{label}：{provenance}", { label, provenance })
+        : t("{label}：已重置，等待刷新", { label });
+    }
     // 余额窗口：金额不拼"剩余 X%"，也没有重置倒计时。
     if (isBalanceWindow(window)) {
       return t("{label}：余额 {amount} · {provenance}", {
         label,
         amount: formatBalance(window.key, view.remainingPercent),
-        provenance: quotaProvenance(view),
+        provenance,
       });
     }
     const reset = Number.isFinite(view.resetsInMinutes)
@@ -143,9 +142,12 @@ export function compactQuotaTooltip(agentId, windows) {
       label,
       percent: Math.round(view.remainingPercent),
       reset,
-      provenance: quotaProvenance(view),
+      provenance,
     });
   });
+  if (note) {
+    lines.push(t("本次刷新：{note}", { note }));
+  }
   return [AGENT_META[agentId].label, ...lines].join("\n");
 }
 
@@ -257,7 +259,7 @@ export function StripDetailCard({ agentId, cell, cardRef }) {
       ) : (
         <p className="strip-detail-empty">{t("官方配额暂不可用")}</p>
       )}
-      {stale && <footer>{t("官方快照 · {age}", { age: formatQuotaAge(firstView.ageMinutes) })}</footer>}
+      {stale && <footer>{quotaProvenance(firstView)}</footer>}
     </aside>
   );
 }
@@ -276,16 +278,19 @@ function quotaPace(view, key) {
   return { delta, tone };
 }
 
-export function QuotaBarRow({ label, view, windowKey, accent }) {
+export function QuotaBarRow({ label, view, windowKey, accent, showMeta = false }) {
   // 余额窗口：金额没有"已用占比"，轨道画满作为中性表达，数值用货币格式。
   const balance = isBalanceWindow({ key: windowKey });
   const severity = quotaSeverity(view, windowKey);
   const pace = balance ? null : quotaPace(view, windowKey);
+  const provenance = view.available ? quotaProvenance(view) : "";
+  const rowTitle = provenance ? t("{label} · {provenance}", { label, provenance }) : undefined;
   return (
     <>
       <div
         className={`quota-bar-row ${severity ? `quota-bar-row--${severity}` : ""}`}
         style={accent ? { "--quota-accent": accent } : undefined}
+        title={rowTitle}
       >
         <small>{label}</small>
         <div className="quota-bar-track" aria-hidden="true">
@@ -307,6 +312,9 @@ export function QuotaBarRow({ label, view, windowKey, accent }) {
               : t("暂不可用")}
         </span>
       </div>
+      {showMeta && provenance && (
+        <small className="quota-window-meta">{provenance}</small>
+      )}
       {pace && (
         <small className={`quota-pace ${pace.tone === "behind" ? "quota-pace--behind" : ""}`}>
           {pace.tone === "ahead"

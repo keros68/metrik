@@ -16,7 +16,15 @@ use std::path::PathBuf;
 /// 简洁的状态栏文本；不读取、不保存对话内容或凭据。安装、串联与委托见
 /// `statusline` 模块。
 pub(crate) const SOURCE_LABEL: &str = "Antigravity CLI statusLine 钩子";
+pub(crate) const CLI_USAGE_SOURCE_LABEL: &str = "Antigravity CLI (agy usage)";
 const HOOK_FLAG: &str = "--antigravity-hook";
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityCliUsageResult {
+    pub imported_at_ms: i64,
+    pub window_count: usize,
+}
 
 static HOST: Host = Host {
     name: "Antigravity CLI",
@@ -54,21 +62,26 @@ struct QuotaWindowSnapshot {
 
 /// 官方 statusLine 载荷里的额度对象：
 /// `"quota": {"gemini-weekly": {"remaining_fraction": 0.94, "reset_time": "...Z", "reset_in_seconds": 560580}}`
+/// 同时兼容 `agy usage --json` 的 `command.data.groups[].buckets[]` 结构。
 fn payload_from_input(input: &Value, now_ms: i64) -> QuotaFile {
-    let windows = input
+    let mut windows: std::collections::BTreeMap<String, QuotaWindowSnapshot> = input
         .get("quota")
         .and_then(Value::as_object)
         .map(|buckets| {
             buckets
                 .iter()
                 .filter_map(|(key, entry)| {
+                    let normalized = normalize_window_key(key);
+                    if normalized.is_empty() {
+                        return None;
+                    }
                     let remaining_percent = remaining_percent(entry)?;
                     if !remaining_percent.is_finite() || !(0.0..=100.0).contains(&remaining_percent)
                     {
                         return None;
                     }
                     Some((
-                        normalize_window_key(key),
+                        normalized,
                         QuotaWindowSnapshot {
                             remaining_percent,
                             resets_at_ms: reset_time_ms(entry, now_ms),
@@ -78,10 +91,70 @@ fn payload_from_input(input: &Value, now_ms: i64) -> QuotaFile {
                 .collect()
         })
         .unwrap_or_default();
+    if windows.is_empty() {
+        windows = windows_from_cli_usage_groups(input, now_ms);
+    }
     QuotaFile {
         received_at_ms: now_ms,
         windows,
     }
+}
+
+/// 解析 `agy usage --json`（`printmode.quotaJSON` → `groupJSON` → `bucketJSON`）：
+/// `{ "command": { "data": { "groups": [{ "name": "...", "buckets": [{ "id": "gemini-weekly", "name": "...", "disabled": false, "remaining_fraction": 0.85, "reset_time": "...Z" }] }] } } }`
+fn windows_from_cli_usage_groups(
+    input: &Value,
+    now_ms: i64,
+) -> std::collections::BTreeMap<String, QuotaWindowSnapshot> {
+    let groups = input
+        .pointer("/command/data/groups")
+        .or_else(|| input.pointer("/data/groups"))
+        .or_else(|| input.get("groups"))
+        .and_then(Value::as_array);
+    let Some(groups) = groups else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut windows = std::collections::BTreeMap::new();
+    for group in groups {
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        for bucket in buckets {
+            if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let raw_key = ["id", "bucket_id", "bucketId", "name"]
+                .into_iter()
+                .find_map(|field| {
+                    bucket
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                });
+            let Some(raw_key) = raw_key else {
+                continue;
+            };
+            let key = normalize_window_key(raw_key);
+            if key.is_empty() {
+                continue;
+            }
+            let Some(pct) = remaining_percent(bucket) else {
+                continue;
+            };
+            if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+                continue;
+            }
+            windows.insert(
+                key,
+                QuotaWindowSnapshot {
+                    remaining_percent: pct,
+                    resets_at_ms: reset_time_ms(bucket, now_ms),
+                },
+            );
+        }
+    }
+    windows
 }
 
 /// 官方桶名是连字符（`gemini-weekly`），引擎与界面的窗口键约定是下划线
@@ -320,6 +393,213 @@ pub fn run_hook() {
             std::time::Duration::from_secs(10),
         )
     });
+}
+
+/// 解析 `agy usage --json` 输出并生成带独立来源标签的配额样本。
+/// `command.data` 不含显式账号标识，因此 `source_label` 单独标注为
+/// `Antigravity CLI (agy usage)`，不冒充桌面客户端会话的已绑定账号。
+pub fn parse_cli_usage_samples(raw: &[u8], now_ms: i64) -> Result<Vec<QuotaSample>> {
+    let text = std::str::from_utf8(raw)
+        .ok()
+        .map(|s| s.trim_start_matches('\u{feff}').trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(tr!(
+                "agy usage 未返回有效输出，保留上次成功快照",
+                "agy usage returned empty output; keeping the last successful snapshot"
+            ))
+        })?;
+    let parsed: Value = serde_json::from_str(text)
+        .or_else(|_| {
+            text.lines()
+                .rev()
+                .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+                .find(|val| !payload_from_input(val, now_ms).windows.is_empty())
+                .ok_or_else(|| serde_json::Error::io(std::io::ErrorKind::InvalidData.into()))
+        })
+        .map_err(|_| {
+            anyhow::anyhow!(tr!(
+                "agy usage 返回的内容不是预期的 JSON，保留上次成功快照",
+                "agy usage output was not the expected JSON; keeping the last successful snapshot"
+            ))
+        })?;
+    let payload = payload_from_input(&parsed, now_ms);
+    if payload.windows.is_empty() {
+        anyhow::bail!(tr!(
+            "agy usage 未返回可用的官方额度窗口，保留上次成功快照",
+            "agy usage returned no usable quota windows; keeping the last successful snapshot"
+        ));
+    }
+    Ok(payload
+        .windows
+        .into_iter()
+        .map(|(key, window)| QuotaSample {
+            adapter_id: "antigravity",
+            resets_at_ms: window
+                .resets_at_ms
+                .and_then(|value| sane_resets_at_ms(&key, value, now_ms)),
+            window_key: key,
+            remaining_percent: window.remaining_percent,
+            collected_at_ms: now_ms,
+            source_label: CLI_USAGE_SOURCE_LABEL.into(),
+            quality: "official_snapshot",
+        })
+        .collect())
+}
+
+fn resolve_agy_command() -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let explicit = std::env::var_os("AGY_BINARY")
+            .filter(|val| !val.is_empty())
+            .map(PathBuf::from)
+            .map(|path| crate::local_file::resolve_owned_accessible_path(&path).into_owned());
+        let mut candidates = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(dirs::data_local_dir)
+        {
+            candidates.push(local.join("agy").join("bin").join("agy.exe"));
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            candidates.push(appdata.join("npm").join("agy.cmd"));
+        }
+        let binary = explicit
+            .or_else(|| {
+                candidates.into_iter().find_map(|candidate| {
+                    let resolved = crate::local_file::resolve_owned_accessible_path(&candidate);
+                    resolved
+                        .try_exists()
+                        .unwrap_or(false)
+                        .then(|| resolved.into_owned())
+                })
+            })
+            .unwrap_or_else(|| PathBuf::from("agy.exe"));
+        let is_batch = binary
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+        if is_batch {
+            let mut command = std::process::Command::new("cmd.exe");
+            command
+                .args(["/D", "/C"])
+                .arg(binary)
+                .args(["usage", "--json"]);
+            command
+        } else {
+            let mut command = std::process::Command::new(binary);
+            command.args(["usage", "--json"]);
+            command
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let binary = if let Some(explicit) =
+            std::env::var_os("AGY_BINARY").filter(|v| !v.is_empty())
+        {
+            PathBuf::from(explicit)
+        } else {
+            let mut candidates = Vec::new();
+            if let Some(home) = dirs::home_dir() {
+                #[cfg(target_os = "macos")]
+                candidates.extend([
+                    home.join("Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+                    PathBuf::from("/Applications/Antigravity.app/Contents/Resources/app/bin/agy"),
+                ]);
+                candidates.extend([
+                    home.join(".local/bin/agy"),
+                    home.join(".agy/bin/agy"),
+                    home.join(".antigravity/bin/agy"),
+                    home.join(".npm-global/bin/agy"),
+                ]);
+            }
+            candidates.extend([
+                PathBuf::from("/opt/homebrew/bin/agy"),
+                PathBuf::from("/usr/local/bin/agy"),
+                PathBuf::from("/usr/bin/agy"),
+            ]);
+            candidates
+                .into_iter()
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| PathBuf::from("agy"))
+        };
+        let mut command = std::process::Command::new(binary);
+        command.args(["usage", "--json"]);
+        command
+    }
+}
+
+/// 用户在设置页显式点击时调用一次 `agy usage --json`（绝不在后台自动轮询中运行）。
+pub fn fetch_cli_usage_samples(timeout: std::time::Duration) -> Result<Vec<QuotaSample>> {
+    let mut command = resolve_agy_command();
+    fetch_cli_usage_samples_with(&mut command, timeout)
+}
+
+fn fetch_cli_usage_samples_with(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<Vec<QuotaSample>> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut tree = crate::child_process::spawn_tree(
+        crate::child_process::Site::AntigravityCliUsage,
+        command,
+    )
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(tr!(
+                "本机未找到 Antigravity CLI（agy），请先安装并在终端完成 agy 登录",
+                "Antigravity CLI (agy) wasn't found on this computer. Install agy and sign in first."
+            ))
+        } else {
+            anyhow::anyhow!(tr!(
+                "无法启动 Antigravity CLI（agy）查询配额",
+                "Couldn't start Antigravity CLI (agy) to query quota"
+            ))
+        }
+    })?;
+
+    let stdout_pipe = tree.child_mut().stdout.take();
+    let stderr_pipe = tree.child_mut().stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(512 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(16 * 1024).read_to_end(&mut sink);
+        }
+    });
+
+    let status = tree.finish(timeout);
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let _ = stderr_reader.join();
+
+    let Some(exit) = status else {
+        let secs = timeout.as_secs().max(1);
+        anyhow::bail!(tr!(
+            "调用 agy usage 超时（{secs} 秒），保留上次成功快照",
+            "agy usage timed out ({secs}s); keeping the last successful snapshot"
+        ));
+    };
+    if !exit.success() {
+        let code = exit.code().unwrap_or(-1);
+        anyhow::bail!(tr!(
+            "agy usage 执行失败（退出码 {code}），请确认已在终端完成 agy 登录",
+            "agy usage exited with status {code}. Make sure agy is signed in."
+        ));
+    }
+    parse_cli_usage_samples(&stdout, chrono::Utc::now().timestamp_millis())
 }
 
 fn render_hook_statusline(
@@ -642,5 +922,115 @@ mod tests {
         assert!(colored.contains("\x1b[36m19-示例课题文档\x1b[0m"));
         assert!(colored.contains("\x1b[32m(master\x1b[91m*\x1b[32m)\x1b[0m"));
         assert!(hook.quota_path().exists());
+    }
+
+    #[test]
+    fn cli_usage_json_parses_groups_buckets_and_labels_cli_source_separately() {
+        let now_ms = 1_796_976_000_000_i64;
+        let reset_iso = chrono::DateTime::from_timestamp_millis(now_ms + 7_200_000)
+            .unwrap()
+            .to_rfc3339();
+        let raw = format!(
+            r#"{{
+                "command": {{
+                    "data": {{
+                        "description": "Google AI Ultra",
+                        "groups": [
+                            {{
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {{
+                                        "id": "gemini-5h",
+                                        "name": "Gemini 5h",
+                                        "remaining_fraction": 1.0,
+                                        "reset_time": "{reset_iso}"
+                                    }},
+                                    {{
+                                        "id": "gemini-weekly",
+                                        "name": "Gemini Weekly",
+                                        "remaining_fraction": 0.4796,
+                                        "reset_time": "{reset_iso}"
+                                    }},
+                                    {{
+                                        "id": "disabled-pool",
+                                        "name": "Disabled",
+                                        "disabled": true,
+                                        "remaining_fraction": 0.25
+                                    }},
+                                    {{
+                                        "id": "credits-only",
+                                        "name": "Credits",
+                                        "remaining_amount": 500.0
+                                    }}
+                                ]
+                            }},
+                            {{
+                                "name": "Claude and GPT Models",
+                                "buckets": [
+                                    {{
+                                        "id": "3p-5h",
+                                        "name": "3p 5h",
+                                        "remaining_fraction": 0.0,
+                                        "reset_time": "{reset_iso}"
+                                    }}
+                                ]
+                            }}
+                        ]
+                    }}
+                }}
+            }}"#
+        );
+
+        let samples = parse_cli_usage_samples(raw.as_bytes(), now_ms).unwrap();
+        assert_eq!(samples.len(), 3);
+        assert_eq!(samples[0].window_key, "3p_5h");
+        assert!((samples[0].remaining_percent - 0.0).abs() < 1e-9);
+        assert_eq!(samples[0].source_label, CLI_USAGE_SOURCE_LABEL);
+        assert_eq!(samples[0].quality, "official_snapshot");
+        assert_eq!(samples[1].window_key, "gemini_5h");
+        assert!((samples[1].remaining_percent - 100.0).abs() < 1e-9);
+        assert_eq!(samples[2].window_key, "gemini_weekly");
+        assert!((samples[2].remaining_percent - 47.96).abs() < 1e-6);
+        assert_eq!(samples[2].resets_at_ms, Some(now_ms + 7_200_000));
+    }
+
+    #[test]
+    fn fetch_cli_usage_samples_handles_process_success_and_timeout_cleanup() {
+        let payload = r#"{"command":{"data":{"groups":[{"name":"Gemini","buckets":[{"id":"gemini-5h","name":"Gemini 5h","remaining_fraction":0.82}]}]}}}"#;
+        let mut ok_cmd = if cfg!(windows) {
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("Write-Output '{payload}'"),
+            ]);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", &format!("printf '%s\\n' '{payload}'")]);
+            cmd
+        };
+        let samples =
+            fetch_cli_usage_samples_with(&mut ok_cmd, std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].window_key, "gemini_5h");
+        assert!((samples[0].remaining_percent - 82.0).abs() < 1e-9);
+        assert_eq!(samples[0].source_label, CLI_USAGE_SOURCE_LABEL);
+
+        let mut slow_cmd = if cfg!(windows) {
+            let mut cmd = std::process::Command::new("PING.EXE");
+            cmd.args(["-n", "30", "127.0.0.1"]);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new("sleep");
+            cmd.arg("30");
+            cmd
+        };
+        let err =
+            fetch_cli_usage_samples_with(&mut slow_cmd, std::time::Duration::from_millis(200))
+                .unwrap_err();
+        assert!(err.to_string().contains("agy usage"));
     }
 }

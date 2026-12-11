@@ -105,6 +105,11 @@ impl OauthError {
                 "Claude 凭据缺少 user:profile 权限，无法查询用量。重新运行 claude login",
                 "The Claude credentials lack the user:profile scope, so usage can't be checked. Run claude login again"
             ),
+            OauthError::Rejected { status: 403 } => tr_in!(
+                lang,
+                "Claude 直连用量接口拒绝访问（HTTP 403），回落到状态栏钩子",
+                "The Claude direct usage endpoint rejected access (HTTP 403); falling back to the statusLine hook"
+            ),
             OauthError::Rejected { status } => tr_in!(
                 lang,
                 "Claude 凭据被拒（{status}），重新运行 claude login",
@@ -728,6 +733,16 @@ mod tests {
         assert_eq!(
             OauthError::Rejected { status: 401 }.text(Lang::En),
             "Claude rejected the credentials (401). Run claude login again"
+        );
+        let forbidden = anyhow::Error::from(OauthError::Rejected { status: 403 });
+        record_error(&connection, &forbidden).unwrap();
+        assert_eq!(
+            last_failure(&connection).unwrap().unwrap().message,
+            "Claude 直连用量接口拒绝访问（HTTP 403），回落到状态栏钩子"
+        );
+        assert_eq!(
+            OauthError::Rejected { status: 403 }.text(Lang::En),
+            "The Claude direct usage endpoint rejected access (HTTP 403); falling back to the statusLine hook"
         );
         assert_eq!(
             OauthError::Network {

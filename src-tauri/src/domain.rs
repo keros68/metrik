@@ -546,9 +546,10 @@ pub struct AgentQuotaView {
     pub agent: String,
     pub binding_window_key: Option<String>,
     pub windows: Vec<AgentQuotaWindow>,
-    /// 没有窗口时的原因（目前只有 Claude 直连查询失败会填）。让"没有数字"
-    /// 这件事可自查，而不是笼统地叫用户去开另一个来源。
+    /// 没有可用窗口、或已开启 OAuth 直连但最近一次刷新失败回退旧快照时的说明。
     pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -566,6 +567,8 @@ pub struct QuotaView {
     pub remaining_percent: f64,
     pub resets_in_minutes: Option<f64>,
     pub age_minutes: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collected_at_ms: Option<i64>,
     pub stale: bool,
     pub reset_expired: bool,
     pub source_label: String,
@@ -863,6 +866,7 @@ mod tests {
                 remaining_percent: remaining,
                 resets_in_minutes: Some(60.0),
                 age_minutes: Some(0.0),
+                collected_at_ms: None,
                 stale: false,
                 reset_expired,
                 source_label: "official".into(),

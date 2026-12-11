@@ -3493,6 +3493,28 @@ html:has(.strip-detail-popup) #root::after {
 
 .quota-pace--behind { color: #8f681f; }
 
+.quota-window-meta {
+  display: block;
+  margin: 4px 0 0 86px;
+  color: #83858a;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+:lang(en) .quota-window-meta {
+  margin-left: 94px;
+}
+
+.quota-group-note {
+  margin: 9px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid rgba(31, 33, 36, 0.06);
+  color: #8f681f;
+  font-size: 11px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
 .agent-list { margin-top: 20px; }
 
 .agent-row {
@@ -5584,6 +5606,11 @@ html:has(.strip-detail-popup) #root::after {
 :root[data-theme="dark"] .quota-bar-row--critical em { color: var(--critical); }
 :root[data-theme="dark"] .quota-pace { color: var(--d-faint); }
 :root[data-theme="dark"] .quota-pace--behind { color: var(--warn); }
+:root[data-theme="dark"] .quota-window-meta { color: var(--d-faint); }
+:root[data-theme="dark"] .quota-group-note {
+  border-top-color: rgba(255, 255, 255, 0.08);
+  color: var(--warn);
+}
 
 /* --- Agent 列表 --- */
 :root[data-theme="dark"] .agent-row {
