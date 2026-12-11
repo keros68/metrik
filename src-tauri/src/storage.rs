@@ -67,10 +67,11 @@ struct StoredUsageEvent {
 
 pub fn open_database(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        crate::local_file::create_dir_all(parent)
             .with_context(|| format!("failed to create app data directory {}", parent.display()))?;
     }
-    let connection = Connection::open(path)
+    let accessible = crate::local_file::resolve_owned_accessible_path(path);
+    let connection = Connection::open(accessible.as_ref())
         .with_context(|| format!("failed to open usage database {}", path.display()))?;
     connection.pragma_update(None, "busy_timeout", 5_000_i64)?;
     crate::schema::ensure_schema(&connection)?;
@@ -86,8 +87,9 @@ pub fn open_database(path: &Path) -> Result<Connection> {
 /// surfaces as an explicit error instead of hanging or fabricating a fresh
 /// empty schema.
 pub fn open_database_read_only(path: &Path) -> Result<Connection> {
+    let accessible = crate::local_file::resolve_accessible_path(path);
     let connection = Connection::open_with_flags(
-        path,
+        accessible.as_ref(),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("failed to open usage database read-only {}", path.display()))?;

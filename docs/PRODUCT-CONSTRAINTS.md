@@ -204,9 +204,17 @@ change.
 
 ### Windows
 
-- In-app updates use the NSIS installer for existing NSIS installations.
-  The update manifest exposes only the format-specific Windows NSIS target.
-  MSI installations are serviced through separate, manual installations.
+- Windows builds, releases, and in-app updates ship only the per-user NSIS
+  installer (`*_x64-setup.exe`); `src-tauri/tauri.windows.conf.json` and the
+  release workflow both disable MSI bundling. The update manifest exposes both
+  `windows-x86_64-nsis` and the generic `windows-x86_64` fallback pointing to
+  the NSIS installer so existing NSIS installations upgrade in place without UAC
+  or `msiexec.exe`. Earlier MSI installations download the NSIS installer
+  through `windows-x86_64`: Tauri's NSIS template invokes the legacy MSI
+  `UninstallString` once to remove `C:\Program Files\Metrik`, then launches the
+  new per-user binary directly via NSIS `RunAsUser` (without `msiexec`
+  `RedirectionGuard`), and refreshes enabled statusLine hook commands and
+  Windows autostart entries to the running binary on startup.
 
 - Compact transparency comes from the window's creation-time per-pixel alpha, so
   the real desktop, its icons, and any window behind Metrik show through. Do not

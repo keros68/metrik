@@ -388,9 +388,10 @@ impl ClaudeOauth {
         }
 
         // 2. 明文凭据文件。
-        if let Some(credentials) = std::fs::read_to_string(self.claude_dir.join(CREDENTIALS_FILE))
-            .ok()
-            .and_then(|raw| parse_credentials(&raw))
+        if let Some(credentials) =
+            crate::local_file::read_to_string(&self.claude_dir.join(CREDENTIALS_FILE))
+                .ok()
+                .and_then(|raw| parse_credentials(&raw))
         {
             return Some(credentials);
         }

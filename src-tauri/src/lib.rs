@@ -387,7 +387,14 @@ fn migrate_legacy_database(legacy_database: &Path, local_database: &Path) -> Res
     migration_result
 }
 
-fn resolve_database_path(legacy_database: &Path, local_database: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_database_path(
+    legacy_database: &Path,
+    local_database: &Path,
+) -> Result<PathBuf> {
+    let legacy_database = local_file::resolve_owned_accessible_path(legacy_database);
+    let local_database = local_file::resolve_owned_accessible_path(local_database);
+    let legacy_database = legacy_database.as_ref();
+    let local_database = local_database.as_ref();
     match migrate_legacy_database(legacy_database, local_database) {
         Ok(()) => {
             if local_database.try_exists().with_context(|| {
@@ -3101,6 +3108,17 @@ pub fn run() {
                     "Metrik could not check the Antigravity CLI statusLine hook ({error:#})"
                 ),
             }
+            // Windows 从旧安装位置（如早期 MSI）热升级迁入 NSIS 用户目录后，若用户原本已开启开机自启，
+            // 同步将注册表自启项更新到当前可执行文件路径；开发调试构建不改写用户注册表。
+            #[cfg(all(windows, not(debug_assertions)))]
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                if app.autolaunch().is_enabled().unwrap_or(false) {
+                    if let Err(error) = app.autolaunch().enable() {
+                        eprintln!("Metrik could not refresh its Windows autostart path ({error})");
+                    }
+                }
+            }
             // Antigravity 的项目归属在 URI 校验落定前只被开发构建写过，回填只填
             // 空值，脏标签无法靠解析器升级改写。启动时静默清一次，下一轮扫描按
             // 新校验重新归属；app_setting 保证每本账本最多执行一次。
@@ -3115,23 +3133,12 @@ pub fn run() {
                 ),
             }
 
-            #[cfg(windows)]
-            {
-                let stored_surfaces = surface_prefs::read_stored(&database_path);
-                if let Ok(mut slot) = windows_surface_slot.lock() {
-                    slot.install_ready(surface_prefs::SurfaceStateMachine::new(stored_surfaces));
-                }
-                app.manage(SurfacePersistLock::default());
-                app.manage(WindowsSurfaceAdmission::default());
-                app.manage(WindowsSurfaceState(windows_surface_slot));
-            }
-
             let response_speed = Arc::new(response_speed::Collector::new(database_path.clone()));
             if response_speed.restore().is_err() {
                 eprintln!("Metrik could not start its optional response-speed collector");
             }
             app.manage(AppState {
-                database_path,
+                database_path: database_path.clone(),
                 scan_gate: Arc::new(Mutex::new(())),
                 quota_gate: Arc::new(Mutex::new(())),
                 quota_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -3139,6 +3146,16 @@ pub fn run() {
                 #[cfg(target_os = "linux")]
                 pinned_hover_monitors: Mutex::new(HashMap::new()),
             });
+            #[cfg(windows)]
+            {
+                let stored_surfaces = surface_prefs::read_stored(&database_path);
+                app.manage(SurfacePersistLock::default());
+                app.manage(WindowsSurfaceAdmission::default());
+                app.manage(WindowsSurfaceState(windows_surface_slot.clone()));
+                if let Ok(mut slot) = windows_surface_slot.lock() {
+                    slot.install_ready(surface_prefs::SurfaceStateMachine::new(stored_surfaces));
+                }
+            }
             #[cfg(windows)]
             {
                 app.manage(strip_detail::StripDetailState::default());

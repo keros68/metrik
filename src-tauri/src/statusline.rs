@@ -175,10 +175,13 @@ impl Installer {
     }
 
     fn write_settings(&self, settings: &Value) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
+        crate::local_file::create_dir_all(&self.dir)?;
         // 写到符号链接的目标上：dotfiles 仓库管理的 settings.json 不能被换成普通文件。
         let settings_path = self.settings_path();
-        let path = match std::fs::canonicalize(&settings_path) {
+        let path = match crate::local_file::mutate_with_owned_junction_fallback(
+            &settings_path,
+            |resolved| std::fs::canonicalize(resolved),
+        ) {
             Ok(path) => path,
             Err(error) if crate::local_file::is_untrusted_mount_point(&error) => {
                 return Err(error.into())
@@ -262,7 +265,7 @@ impl Installer {
 
     pub fn install(&self) -> Result<HookStatus> {
         let mut settings = self.read_settings()?;
-        std::fs::create_dir_all(&self.dir)?;
+        crate::local_file::create_dir_all(&self.dir)?;
 
         // 已有他人 statusLine：备份原设置并串联其 command；重装时沿用已备份的命令。
         let mut delegate = String::new();
@@ -283,13 +286,16 @@ impl Installer {
                     "{host} already has a statusLine that can't be chained (no command field). Not installed, to avoid overwriting it."
                 ));
             };
-            std::fs::write(self.backup_path(), serde_json::to_string_pretty(&existing)?)
-                .with_context(|| {
-                    tr!(
-                        "无法备份原有 statusLine 设置",
-                        "Couldn't back up the existing statusLine setting"
-                    )
-                })?;
+            crate::local_file::write(
+                &self.backup_path(),
+                serde_json::to_string_pretty(&existing)?,
+            )
+            .with_context(|| {
+                tr!(
+                    "无法备份原有 statusLine 设置",
+                    "Couldn't back up the existing statusLine setting"
+                )
+            })?;
             delegate = command;
         }
 
@@ -308,7 +314,7 @@ impl Installer {
         self.write_settings(&settings)?;
         // 原生入口不再需要委托脚本：删掉升级前留下的旧脚本。
         if let Some(path) = self.legacy_script_path() {
-            let _ = std::fs::remove_file(path);
+            let _ = crate::local_file::remove_file(&path);
         }
         self.status()
     }
@@ -368,12 +374,24 @@ impl Installer {
             }
             self.write_settings(&settings)?;
         }
-        if let Some(path) = self.legacy_script_path() {
-            let _ = std::fs::remove_file(path);
+        for optional_file in [
+            self.legacy_script_path(),
+            Some(self.metadata_path()),
+            Some(self.quota_path()),
+            Some(self.backup_path()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match crate::local_file::remove_file(&optional_file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if crate::local_file::is_untrusted_mount_point(&error) => {
+                    return Err(error.into());
+                }
+                Err(_) => {}
+            }
         }
-        let _ = std::fs::remove_file(self.metadata_path());
-        let _ = std::fs::remove_file(self.quota_path());
-        let _ = std::fs::remove_file(self.backup_path());
         self.status()
     }
 }
@@ -599,21 +617,21 @@ fn is_network_or_unc_path(path: &Path) -> bool {
 /// 沿父目录向上读取 `.git/HEAD`（兼容常规仓库与 worktree/submodule 的 `.git` 指针文件），
 /// 不拉起任何 `git` 子进程；跳过 UNC 网络路径以避免 Windows SMB 超时阻塞状态栏。
 pub(crate) fn git_head_branch(start: &Path) -> Option<String> {
-    if is_network_or_unc_path(start) || !start.exists() {
+    if is_network_or_unc_path(start) || !crate::local_file::path_exists(start) {
         return None;
     }
-    let mut current = if start.is_file() {
+    let mut current = if crate::local_file::is_file(start) {
         start.parent()
     } else {
         Some(start)
     };
     while let Some(dir) = current {
         let dot_git = dir.join(".git");
-        if dot_git.is_dir() {
+        if crate::local_file::is_dir(&dot_git) {
             return parse_git_head(&dot_git.join("HEAD"));
         }
-        if dot_git.is_file() {
-            let pointer = std::fs::read_to_string(&dot_git).ok()?;
+        if crate::local_file::is_file(&dot_git) {
+            let pointer = crate::local_file::read_to_string(&dot_git).ok()?;
             let raw_gitdir = pointer
                 .lines()
                 .find_map(|line| line.strip_prefix("gitdir:"))?
@@ -638,7 +656,7 @@ pub(crate) fn git_head_branch(start: &Path) -> Option<String> {
 }
 
 fn parse_git_head(head_path: &Path) -> Option<String> {
-    let head = std::fs::read_to_string(head_path).ok()?;
+    let head = crate::local_file::read_to_string(head_path).ok()?;
     let head = head.trim();
     if let Some(reference) = head.strip_prefix("ref:") {
         let reference = reference.trim();
@@ -795,15 +813,17 @@ fn read_optional_json<T: serde::de::DeserializeOwned>(
 /// 先写同目录的 `<文件名>.tmp-<pid>` 再改名，读者永远看不到半个文件。
 /// 被终止的调用留下的暂存文件由 `sweep_stale_files` 按这个前缀清理。
 pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut staged = path.as_os_str().to_owned();
-    staged.push(format!(".tmp-{}", std::process::id()));
-    let staged = PathBuf::from(staged);
-    std::fs::write(&staged, bytes)?;
-    let installed = std::fs::rename(&staged, path);
-    if installed.is_err() {
-        let _ = std::fs::remove_file(&staged);
-    }
-    installed
+    crate::local_file::mutate_entry_with_owned_junction_fallback(path, |resolved| {
+        let mut staged = resolved.as_os_str().to_owned();
+        staged.push(format!(".tmp-{}", std::process::id()));
+        let staged = PathBuf::from(staged);
+        std::fs::write(&staged, bytes)?;
+        let installed = std::fs::rename(&staged, resolved);
+        if installed.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        installed
+    })
 }
 
 /// 应用被移动/重装后绝对路径会变：命令仍以钩子旗标结尾且第一个 token 的
@@ -825,7 +845,7 @@ pub(crate) fn sweep_stale_files(
     prefix: &str,
     stale_before: std::time::SystemTime,
 ) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Ok(entries) = crate::local_file::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
@@ -837,7 +857,7 @@ pub(crate) fn sweep_stale_files(
             .and_then(|metadata| metadata.modified())
             .is_ok_and(|modified| modified < stale_before);
         if is_stale {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = crate::local_file::remove_file(&directory.join(entry.file_name()));
         }
     }
 }

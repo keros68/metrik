@@ -261,7 +261,7 @@ fn qoder_cookie_file() -> Option<PathBuf> {
 }
 
 fn read_qoder_cookie_file() -> Option<String> {
-    let raw = std::fs::read_to_string(qoder_cookie_file()?).ok()?;
+    let raw = crate::local_file::read_to_string(&qoder_cookie_file()?).ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -706,12 +706,12 @@ struct BuddyAuth {
 /// 取第一个含 accessToken 的文件。
 fn resolve_workbuddy_credential() -> Option<WorkbuddyCredential> {
     for dir in workbuddy_auth_dirs() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(entries) = crate::local_file::read_dir(&dir) else {
             continue;
         };
         let mut files: Vec<PathBuf> = entries
             .filter_map(Result::ok)
-            .map(|entry| entry.path())
+            .map(|entry| dir.join(entry.file_name()))
             .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("info"))
             .collect();
         // workbuddy-desktop.info 优先于 CodeBuddy 的文件（本项目 Agent 名为 workbuddy）。
@@ -723,7 +723,7 @@ fn resolve_workbuddy_credential() -> Option<WorkbuddyCredential> {
             !name.contains("workbuddy")
         });
         for path in files {
-            let Ok(raw) = std::fs::read_to_string(&path) else {
+            let Ok(raw) = crate::local_file::read_to_string(&path) else {
                 continue;
             };
             let Ok(parsed) =
@@ -954,7 +954,7 @@ fn resolve_glm_credentials() -> Vec<GlmCredential> {
     // zcode 的 provider 配置最优先：它是 coding-plan 产品自己的配置，
     // key 与套餐必然对应；环境变量反而可能是别的产品的。
     for path in zcode_config_paths() {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(raw) = crate::local_file::read_to_string(&path) {
             for (token, region) in glm_keys_from_zcode_config(&raw) {
                 push(token, region);
             }
@@ -974,7 +974,7 @@ fn resolve_glm_credentials() -> Vec<GlmCredential> {
     }
     // 国内 GLM 工具链的单行明文 key 文件，同样按 bigmodel 端点试。
     for path in glm_plaintext_key_files() {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(raw) = crate::local_file::read_to_string(&path) {
             if let Some(token) = first_key_line(&raw) {
                 push(token, GlmRegion::Bigmodel);
             }
@@ -1037,7 +1037,7 @@ fn pi_auth_paths() -> Vec<PathBuf> {
 pub fn pi_auth_has_qwen_token_plan() -> bool {
     pi_auth_paths()
         .iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|path| crate::local_file::read_to_string(path).ok())
         .any(|raw| auth_json_has_qwen_token_plan(&raw))
 }
 
@@ -1054,7 +1054,7 @@ fn auth_json_has_qwen_token_plan(raw: &str) -> bool {
 /// 不逐把试。
 fn resolve_pi_glm_credentials() -> Vec<GlmCredential> {
     for path in pi_auth_paths() {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        let Ok(raw) = crate::local_file::read_to_string(&path) else {
             continue;
         };
         let credentials = pi_glm_credentials_from_auth_json(&raw);
@@ -1134,14 +1134,14 @@ fn resolve_kimi_credential_from_paths(
     oauth_paths: &[PathBuf],
 ) -> Option<String> {
     for path in config_paths {
-        if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(raw) = crate::local_file::read_to_string(path) {
             if let Some(key) = kimi_config_key(&raw) {
                 return Some(key);
             }
         }
     }
     for path in oauth_paths {
-        if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(raw) = crate::local_file::read_to_string(path) {
             if let Some(token) = extract_scalar(&raw, "access_token") {
                 return Some(token);
             }
@@ -1244,7 +1244,7 @@ fn kimiwork_token_paths() -> Vec<PathBuf> {
 
 fn resolve_kimiwork_credential() -> Option<String> {
     for path in kimiwork_token_paths() {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        let Ok(raw) = crate::local_file::read_to_string(&path) else {
             continue;
         };
         // token-store.json 是 snake_case，daimon config.json 是 camelCase。
@@ -1266,7 +1266,7 @@ fn resolve_opencode_go_credential() -> Option<String> {
         .or_else(|| nonempty(read_opencode_auth().get("opencode-go")))
         .or_else(|| {
             pi_auth_paths().iter().find_map(|path| {
-                let raw = std::fs::read_to_string(path).ok()?;
+                let raw = crate::local_file::read_to_string(path).ok()?;
                 nonempty(parse_provider_key_map(&raw).get("opencode-go"))
             })
         })
@@ -1292,7 +1292,7 @@ fn resolve_deepseek_credentials() -> Vec<String> {
     push(env_nonempty("DEEPSEEK_API_KEY"));
     push(nonempty(read_opencode_auth().get("deepseek")));
     for path in pi_auth_paths() {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(raw) = crate::local_file::read_to_string(&path) {
             push(nonempty(parse_provider_key_map(&raw).get("deepseek")));
         }
     }
@@ -1316,7 +1316,7 @@ pub fn read_deepseek_key() -> Result<Option<String>> {
     let Some(path) = deepseek_key_path() else {
         return Ok(None);
     };
-    match std::fs::read_to_string(path) {
+    match crate::local_file::read_to_string(&path) {
         Ok(raw) => normalize_deepseek_key(&raw)
             .map(|key| Some(key.to_owned()))
             .with_context(|| {
@@ -1343,7 +1343,7 @@ pub fn write_deepseek_key(key: Option<&str>) -> Result<()> {
 fn write_deepseek_key_file(path: &Path, key: Option<&str>) -> Result<()> {
     if let Some(key) = key {
         crate::local_file::write_atomic(path, key.as_bytes(), true)?;
-    } else if let Err(error) = std::fs::remove_file(path) {
+    } else if let Err(error) = crate::local_file::remove_file(path) {
         if error.kind() != std::io::ErrorKind::NotFound {
             return Err(error.into());
         }
@@ -1352,7 +1352,7 @@ fn write_deepseek_key_file(path: &Path, key: Option<&str>) -> Result<()> {
 }
 
 pub fn deepseek_key_source() -> Option<&'static str> {
-    if deepseek_key_path().is_some_and(|path| path.is_file()) {
+    if deepseek_key_path().is_some_and(|path| crate::local_file::is_file(&path)) {
         return Some("file");
     }
     (!resolve_deepseek_credentials().is_empty()).then_some("automatic")
@@ -1383,7 +1383,7 @@ fn parse_provider_key_map(raw: &str) -> HashMap<String, String> {
 
 fn read_opencode_auth() -> HashMap<String, String> {
     for path in opencode_auth_paths() {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(raw) = crate::local_file::read_to_string(&path) {
             let map = parse_provider_key_map(&raw);
             if !map.is_empty() {
                 return map;

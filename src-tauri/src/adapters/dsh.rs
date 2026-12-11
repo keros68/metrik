@@ -102,7 +102,7 @@ const ZSTD_CHUNK_BYTES: usize = 128 * 1024;
 /// 的前缀；前缀里被截断的最后一行由调用方按"未写完"处理。
 fn read_transcript(path: &Path, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
     let mut raw = Vec::new();
-    std::fs::File::open(path)?
+    crate::local_file::open_file(path)?
         .take(limit as u64 + 1)
         .read_to_end(&mut raw)?;
     if raw.len() > limit {
@@ -218,7 +218,9 @@ impl AgentAdapter for DshAdapter {
     fn discover(&self, cutoff_ms: i64) -> Vec<SourceCandidate> {
         // 每个会话目录只取版本号最大的代际；同代际压缩与明文并存时取较新的。
         let mut newest: HashMap<PathBuf, (u32, i64, PathBuf, u64)> = HashMap::new();
-        for entry in WalkDir::new(self.home.join("sessions"))
+        let sessions_root = self.home.join("sessions");
+        let io_root = crate::local_file::resolve_accessible_path(&sessions_root);
+        for entry in WalkDir::new(io_root.as_ref())
             .max_depth(3)
             .follow_links(false)
             .into_iter()
@@ -232,10 +234,15 @@ impl AgentAdapter for DshAdapter {
                 continue;
             };
             let mtime_ns = super::file_mtime_ns(&metadata);
-            let Some(directory) = entry.path().parent().map(Path::to_path_buf) else {
+            let io_path = entry.into_path();
+            let logical_path = io_path
+                .strip_prefix(io_root.as_ref())
+                .map(|rel| sessions_root.join(rel))
+                .unwrap_or(io_path);
+            let Some(directory) = logical_path.parent().map(Path::to_path_buf) else {
                 continue;
             };
-            let candidate = (version, mtime_ns, entry.into_path(), metadata.len());
+            let candidate = (version, mtime_ns, logical_path, metadata.len());
             match newest.get(&directory) {
                 Some(current) if (current.0, current.1) >= (candidate.0, candidate.1) => {}
                 _ => {

@@ -48,7 +48,7 @@ pub enum StoredFloatingSurfaces {
 /// 区分“确实不存在（Missing）”、“行损坏（Malformed）”与“临时读取失败（ReadError）”，
 /// 避免暂时读失败时误用旧 `localStorage` 或默认值覆盖用户真实配置。
 pub fn read_stored(database_path: &Path) -> StoredFloatingSurfaces {
-    match std::fs::metadata(database_path) {
+    match crate::local_file::metadata(database_path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return StoredFloatingSurfaces::ReadError,
         Err(error) if error.kind() == ErrorKind::NotFound => {

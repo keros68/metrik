@@ -31,8 +31,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Windows 仅发布与分发用户态 NSIS 安装包，保持无 UAC、无 msiexec
+          # RedirectionGuard 的原生热升级；不构建 MSI 包。
           - platform: windows-latest
-            args: ""
+            args: "--bundles nsis"
             warm-args: ""
             rust-targets: ""
             widget-archs: ""
@@ -151,6 +153,17 @@ jobs:
           test "$widget_release" = "$host_release"
           codesign --verify --deep --strict --verbose=2 "$app_path"
 
+      - name: Verify Windows NSIS package was built without MSI
+        if: github.ref_type == 'tag' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $nsis = Get-ChildItem -Path src-tauri/target -Recurse -Filter '*_x64-setup.exe' |
+            Where-Object { $_.FullName -match '[\\/]release[\\/]bundle[\\/]nsis[\\/]' }
+          if (-not $nsis) { throw 'Expected NSIS installer bundle was not produced.' }
+          $msi = Get-ChildItem -Path src-tauri/target -Recurse -Filter '*.msi' |
+            Where-Object { $_.FullName -match '[\\/]release[\\/]bundle[\\/]msi[\\/]' }
+          if ($msi) { throw 'Unexpected MSI bundle was produced for a Windows NSIS-only release.' }
+
       # 打包步骤成功不代表两个分发格式都产出了；缺失时直接判红，避免
       # Release 页只有其中一种包。
       - name: Verify Linux packages were built
@@ -169,23 +182,30 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ github.ref_name }}
     steps:
-      - name: Publish the NSIS-only Windows updater manifest to the draft
+      - name: Publish the NSIS Windows updater manifest to the draft
         run: |
           set -euo pipefail
           gh release list --limit 30 --json tagName,isDraft |
             jq -e --arg tag "$RELEASE_TAG" '[.[] | select(.tagName == $tag)] == [{tagName: $tag, isDraft: true}]'
           gh release download "$RELEASE_TAG" --pattern latest.json --output generated.json
-          # Tauri falls back to the generic platform key if the installed format
-          # has no entry. Keep only the explicit NSIS target to prevent a format switch.
-          jq '.platforms |= with_entries(select(
-            (.key | startswith("windows-") | not) or .key == "windows-x86_64-nsis"
-          ))' generated.json > latest.json
+          # Expose both windows-x86_64-nsis and the generic windows-x86_64 fallback
+          # pointing to the NSIS installer so existing NSIS and legacy MSI installs
+          # both upgrade through native per-user NSIS hot updates without msiexec.
+          jq '
+            .platforms["windows-x86_64"] = .platforms["windows-x86_64-nsis"] |
+            .platforms |= with_entries(select(
+              (.key | startswith("windows-") | not)
+              or .key == "windows-x86_64"
+              or .key == "windows-x86_64-nsis"
+            ))
+          ' generated.json > latest.json
           jq -e --arg version "${RELEASE_TAG#v}" '
             .version == $version and
             (.platforms | keys == [
               "darwin-aarch64", "darwin-aarch64-app", "darwin-x86_64",
-              "darwin-x86_64-app", "windows-x86_64-nsis"
+              "darwin-x86_64-app", "windows-x86_64", "windows-x86_64-nsis"
             ]) and
+            (.platforms["windows-x86_64"].url | endswith("_x64-setup.exe")) and
             (.platforms["windows-x86_64-nsis"].url | endswith("_x64-setup.exe"))
           ' latest.json
           gh release upload "$RELEASE_TAG" latest.json --clobber
