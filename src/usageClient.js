@@ -62,6 +62,60 @@ function demoSeries(period) {
   });
 }
 
+function demoCostSeries(period, scale) {
+  const config = PERIOD_SCALE[period] || PERIOD_SCALE.today;
+  const monthProfile = [
+    0.08, 0.16, 0.05, 0.44, 0.72, 0.18, 0.09, 0.56, 0.96, 0.34,
+    0.64, 1.34, 0.42, 0.11, 0.21, 0.82, 1.52, 1.14, 0.31, 0.62,
+    0.19, 0.07, 0.88, 1.76, 2.12, 1.41, 0.66, 0.28, 1.04, 0.77,
+  ];
+  const weekProfile = [0.62, 1.18, 0.84, 1.65, 1.26, 0.28, 0.78];
+  const todayProfile = [
+    0, 0, 0.04, 0.09, 0.05, 0.12, 0.28, 0.52,
+    0.76, 1.15, 1.48, 0.92, 0.38, 0.64, 1.24, 1.68,
+    1.94, 1.32, 0.58, 0.84, 1.42, 1.08, 0.46, 0.31,
+  ];
+  const profile = period === "today" ? todayProfile : period === "week" ? weekProfile : monthProfile;
+  const weights = Array.from({ length: config.points }, (_, index) => profile[index % profile.length]);
+  const weightSum = weights.reduce((sum, value) => sum + value, 0) || 1;
+  const targets = {
+    codex: 2.31 * scale,
+    claude: 3.31 * scale,
+    grok: 0.22 * scale,
+    hermes: 0.09 * scale,
+  };
+  const unpricedTargets = {
+    zcode: Math.round(52_800 * scale),
+    opencode: Math.round(76_400 * scale),
+    kimi: Math.round(38_200 * scale),
+    antigravity: Math.round(31_500 * scale),
+    workbuddy: Math.round(24_800 * scale),
+  };
+  return weights.map((weight, index) => {
+    const share = weight / weightSum;
+    const codexUsd = targets.codex * share;
+    const claudeUsd = targets.claude * share;
+    const grokUsd = targets.grok * share;
+    const hermesUsd = targets.hermes * share;
+    const unpricedByAgent = Object.fromEntries(
+      Object.entries(unpricedTargets).map(([id, total]) => [id, Math.round(total * share)]),
+    );
+    const unpricedTokens = Object.values(unpricedByAgent).reduce((sum, value) => sum + value, 0);
+    return {
+      label: config.label(index),
+      usd: codexUsd + claudeUsd + grokUsd + hermesUsd,
+      unpricedTokens,
+      byAgent: {
+        codex: codexUsd,
+        claude: claudeUsd,
+        grok: grokUsd,
+        hermes: hermesUsd,
+      },
+      unpricedByAgent,
+    };
+  });
+}
+
 function demoQuotaView(remainingPercent, resetsInMinutes, overrides = {}) {
   return {
     available: true,
@@ -206,7 +260,9 @@ function demoSnapshot(period = "today") {
         { agent: "antigravity", usd: 0, unpricedTokens: antigravityTokens },
         { agent: "workbuddy", usd: 0, unpricedTokens: workbuddyTokens },
         { agent: "grok", usd: 0.22 * scale, unpricedTokens: 0 },
+        { agent: "hermes", usd: 0.09 * scale, unpricedTokens: 0 },
       ],
+      series: demoCostSeries(period, scale),
     },
     models: [
       {

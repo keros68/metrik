@@ -11,9 +11,9 @@ use crate::detect;
 use crate::domain::ProjectReportRow;
 use crate::domain::{
     stable_hash, AgentCost, AgentQuotaView, AgentReportRow, AgentSummary, CollectionSelection,
-    CostSummary, DayUsage, IndexingView, ModelRequestTiming, ModelSummary, ProjectSummary,
-    QuotaView, SeriesPoint, SessionSummary, SourceView, SyncView, TimingMetric, UsageProjects,
-    UsageReport, UsageSessions, UsageSnapshot, AGENT_IDS,
+    CostSeriesPoint, CostSummary, DayUsage, IndexingView, ModelRequestTiming, ModelSummary,
+    ProjectSummary, QuotaView, SeriesPoint, SessionSummary, SourceView, SyncView, TimingMetric,
+    UsageProjects, UsageReport, UsageSessions, UsageSnapshot, AGENT_IDS,
 };
 use crate::i18n::{self, Lang};
 use crate::pricing;
@@ -400,19 +400,24 @@ impl CostAccrual {
         occurred_at_ms: i64,
         comps: &TokenComponents,
         request_input_tokens: Option<i64>,
-    ) {
+    ) -> Option<f64> {
         match model.and_then(|model| {
             pricing::price_for_request(model, occurred_at_ms, request_input_tokens)
         }) {
             Some(price) => {
                 self.priced_any = true;
-                self.usd += comps.input_uncached as f64 * price.input / 1_000_000.0
+                let delta = comps.input_uncached as f64 * price.input / 1_000_000.0
                     + comps.cache_read as f64 * price.cache_read / 1_000_000.0
                     + comps.cache_write as f64 * price.cache_write / 1_000_000.0
                     + comps.output as f64 * price.output / 1_000_000.0;
+                self.usd += delta;
+                Some(delta)
             }
             // 一个模型都没定价时对外仍报"无法估算"，不报 $0。
-            None => self.unpriced_tokens += comps.processed(),
+            None => {
+                self.unpriced_tokens += comps.processed();
+                None
+            }
         }
     }
 
@@ -1209,6 +1214,14 @@ fn query_snapshot_at_inner(
         .iter()
         .map(|agent| (*agent, CostAccrual::default()))
         .collect();
+    let mut cost_buckets: HashMap<&str, Vec<f64>> = AGENT_IDS
+        .iter()
+        .map(|agent| (*agent, vec![0.0_f64; bucket_count]))
+        .collect();
+    let mut unpriced_buckets: HashMap<&str, Vec<i64>> = AGENT_IDS
+        .iter()
+        .map(|agent| (*agent, vec![0_i64; bucket_count]))
+        .collect();
 
     for event in events {
         let Some(agent) = AGENT_IDS.iter().find(|agent| **agent == event.adapter) else {
@@ -1244,12 +1257,20 @@ fn query_snapshot_at_inner(
             .entry(((*agent).to_owned(), model_key))
             .or_default()
             .add(raw_model, &event);
-        agent_cost.get_mut(agent).expect("registered agent").add(
+        match agent_cost.get_mut(agent).expect("registered agent").add(
             model,
             event.timestamp,
             &event.comps,
             event.request_input_tokens,
-        );
+        ) {
+            Some(delta_usd) => {
+                cost_buckets.get_mut(agent).expect("registered agent")[index] += delta_usd;
+            }
+            None => {
+                unpriced_buckets.get_mut(agent).expect("registered agent")[index] +=
+                    event.comps.processed();
+            }
+        }
     }
 
     if period == "today" {
@@ -1306,6 +1327,36 @@ fn query_snapshot_at_inner(
         }
     };
 
+    let cost_series = (0..bucket_count)
+        .map(|index| {
+            let mut bucket_usd = 0.0;
+            let mut bucket_unpriced = 0_i64;
+            let by_agent = AGENT_IDS
+                .iter()
+                .map(|agent| {
+                    let value = cost_buckets[agent][index];
+                    bucket_usd += value;
+                    ((*agent).to_owned(), value)
+                })
+                .collect();
+            let unpriced_by_agent = AGENT_IDS
+                .iter()
+                .map(|agent| {
+                    let value = unpriced_buckets[agent][index];
+                    bucket_unpriced += value;
+                    ((*agent).to_owned(), value)
+                })
+                .collect();
+            CostSeriesPoint {
+                label: bucket_label(lang, period, start_date, index),
+                usd: bucket_usd,
+                unpriced_tokens: bucket_unpriced,
+                by_agent,
+                unpriced_by_agent,
+            }
+        })
+        .collect();
+
     let cost = CostSummary {
         available: true,
         total_usd: agent_cost.values().map(|accrual| accrual.usd).sum(),
@@ -1322,6 +1373,7 @@ fn query_snapshot_at_inner(
                 unpriced_tokens: agent_cost[agent].unpriced_tokens,
             })
             .collect(),
+        series: cost_series,
     };
 
     // 安装探针只碰文件系统与已配置的凭据，一次快照查一遍即可。
@@ -4286,6 +4338,49 @@ mod tests {
             .sum();
         assert!((by_agent_total_usd - snapshot.cost.total_usd).abs() < 1e-9);
         assert_eq!(by_agent_total_unpriced, snapshot.cost.unpriced_tokens);
+
+        assert_eq!(snapshot.cost.series.len(), 13);
+        assert!((snapshot.cost.series[10].usd - expected_total_usd).abs() < 1e-9);
+        assert!(
+            (snapshot.cost.series[10].by_agent["codex"]
+                - (expected_gpt5_usd + expected_gpt52codex_usd))
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (snapshot.cost.series[10].by_agent["claude"] - expected_claude_sonnet_usd).abs() < 1e-9
+        );
+        assert_eq!(snapshot.cost.series[11].usd, 0.0);
+        assert_eq!(
+            snapshot.cost.series[10].unpriced_tokens,
+            expected_unpriced_tokens
+        );
+        assert_eq!(snapshot.cost.series[10].unpriced_by_agent["codex"], 40);
+        assert_eq!(snapshot.cost.series[10].unpriced_by_agent["claude"], 150);
+        assert_eq!(snapshot.cost.series[11].unpriced_tokens, 0);
+        let series_sum: f64 = snapshot.cost.series.iter().map(|point| point.usd).sum();
+        let unpriced_sum: i64 = snapshot
+            .cost
+            .series
+            .iter()
+            .map(|point| point.unpriced_tokens)
+            .sum();
+        assert!((series_sum - snapshot.cost.total_usd).abs() < 1e-9);
+        assert_eq!(unpriced_sum, snapshot.cost.unpriced_tokens);
+
+        let week_snapshot =
+            query_snapshot_at(&connection, "week", ScanReport::default(), local_now).unwrap();
+        assert_eq!(week_snapshot.cost.series.len(), 7);
+        assert!((week_snapshot.cost.series[6].usd - expected_total_usd).abs() < 1e-9);
+        assert_eq!(
+            week_snapshot.cost.series[6].unpriced_tokens,
+            expected_unpriced_tokens
+        );
+
+        let month_snapshot =
+            query_snapshot_at(&connection, "month", ScanReport::default(), local_now).unwrap();
+        assert_eq!(month_snapshot.cost.series.len(), 30);
+        assert!((month_snapshot.cost.series[29].usd - expected_total_usd).abs() < 1e-9);
     }
 
     #[test]

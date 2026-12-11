@@ -203,10 +203,14 @@ change.
 
 ## Platform forms
 
-- The selected visual direction is `design/reference-option-2.png`. Metrik
-  should feel restrained and platform-native through typography, material
-  depth, spacing, and motion without imitating Apple branding or proprietary
-  screens.
+- The expanded main panel uses a geometric sans-serif (`Geist Variable`) Bento
+  dashboard layout (defaulting to the dark Bento theme until the user picks a
+  theme), consolidating the Agent pill filter, usage trend with inline token
+  composition, horizontal bucketed cost strip, and 26-week activity heatmap
+  while keeping official quota, locally parsed usage, and estimated cost in
+  visibly separate Bento cards. Metrik should feel restrained and
+  platform-native through typography, material depth, spacing, and motion
+  without imitating Apple branding or proprietary screens.
 - The default desktop form is a compact approximately 380 × 440 widget. The
   title bar has a shortcut to the main panel. Both quota strip orientations
   offer the shortcut inside their controls menu, whose entry is visible when

@@ -8,9 +8,23 @@ const AXIS_FONT = '12px "Geist Variable", "Segoe UI Variable", sans-serif';
 
 // 坐标轴/网格用中性灰，随主题切换取值：canvas 由 JS 绘制，收不到 CSS 变量。
 const AXIS_COLORS = {
-  light: { axis: "#77797c", grid: "rgba(80, 83, 88, 0.16)" },
-  dark: { axis: "#8f9198", grid: "rgba(160, 163, 170, 0.16)" },
+  light: { axis: "#667085", grid: "rgba(15, 23, 42, 0.08)" },
+  dark: { axis: "#7f8796", grid: "rgba(255, 255, 255, 0.075)" },
 };
+
+function computeNiceAxisSplits(max) {
+  const safeMax = Number.isFinite(max) && max > 0 ? max : 1;
+  const rawStep = safeMax / 5;
+  const magnitude = 10 ** Math.floor(Math.log10(rawStep));
+  const normalized = rawStep / magnitude;
+  const factor = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 2.5 ? 2.5 : normalized <= 5 ? 5 : 10;
+  const step = Math.max(1, Math.round(factor * magnitude));
+  const count = Math.floor(safeMax / step);
+  if (count < 1) {
+    return [0, Math.max(1, Math.floor(safeMax))];
+  }
+  return Array.from({ length: count + 1 }, (_, index) => index * step);
+}
 
 export function UsagePlot({ series, visibleAgents, selectedAgent, agentLabels = {}, formatTokens, dark = false }) {
   const shellRef = useRef(null);
@@ -54,8 +68,8 @@ export function UsagePlot({ series, visibleAgents, selectedAgent, agentLabels = 
     const plot = new uPlot(
       {
         width: Math.max(320, host.clientWidth),
-        height: Math.max(260, host.clientHeight),
-        padding: [16, 28, 0, 8],
+        height: Math.max(204, host.clientHeight),
+        padding: [20, 24, 0, 6],
         legend: { show: false },
         cursor: {
           drag: { x: false, y: false },
@@ -64,7 +78,7 @@ export function UsagePlot({ series, visibleAgents, selectedAgent, agentLabels = 
         scales: {
           x: { time: false },
           y: {
-            range: (_u, min, max) => [Math.min(0, min), Math.max(1, max * 1.16)],
+            range: (_u, min, max) => [Math.min(0, min), Math.max(1, max * 1.18)],
           },
         },
         axes: [
@@ -85,10 +99,7 @@ export function UsagePlot({ series, visibleAgents, selectedAgent, agentLabels = 
             gap: 8,
             ticks: { show: false },
             grid: { stroke: axisTone.grid, width: 1, dash: [3, 6] },
-            splits: (_u, _axis, _min, max) => {
-              const step = Math.max(1, Math.ceil(max / 5 / 10_000) * 10_000);
-              return Array.from({ length: Math.ceil(max / step) + 1 }, (_, index) => index * step);
-            },
+            splits: (_u, _axis, _min, max) => computeNiceAxisSplits(max),
             values: (_u, values) => values.map(compactTokens),
           },
         ],
@@ -148,7 +159,7 @@ export function UsagePlot({ series, visibleAgents, selectedAgent, agentLabels = 
       const entry = entries[0];
       if (!entry) return;
       const { width, height } = entry.contentRect;
-      plot.setSize({ width: Math.max(320, Math.floor(width)), height: Math.max(260, Math.floor(height)) });
+      plot.setSize({ width: Math.max(320, Math.floor(width)), height: Math.max(204, Math.floor(height)) });
     });
     observer.observe(host);
 
@@ -174,27 +185,29 @@ export function UsagePlot({ series, visibleAgents, selectedAgent, agentLabels = 
         <span ref={tooltipTimeRef} />
         <div className="chart-tooltip-values" ref={tooltipValueRef} />
       </div>
-      <table className="sr-only">
-        <caption>{t("当前筛选条件下的用量趋势数据")}</caption>
-        <thead>
-          <tr>
-            <th scope="col">{t("时间")}</th>
-            {activeAgents.map((agent) => (
-              <th scope="col" key={agent}>{agentLabels[agent] || agent}</th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {accessibleRows.map((row, index) => (
-            <tr key={`${row.label}-${index}`}>
-              <th scope="row">{row.label}</th>
-              {row.values.map((value, valueIndex) => (
-                <td key={valueIndex}>{formatTokens(value)}</td>
+      <div className="sr-only">
+        <table>
+          <caption>{t("当前筛选条件下的用量趋势数据")}</caption>
+          <thead>
+            <tr>
+              <th scope="col">{t("时间")}</th>
+              {activeAgents.map((agent) => (
+                <th scope="col" key={agent}>{agentLabels[agent] || agent}</th>
               ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {accessibleRows.map((row, index) => (
+              <tr key={`${row.label}-${index}`}>
+                <th scope="row">{row.label}</th>
+                {row.values.map((value, valueIndex) => (
+                  <td key={valueIndex}>{formatTokens(value)}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

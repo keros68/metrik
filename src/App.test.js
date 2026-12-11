@@ -127,3 +127,95 @@ test("antigravityDiagnosticText exports sanitized OS error codes and redirection
   assert.equal(parsed.usage.error, "untrusted_mount_point");
   assert.equal(parsed.usage.osError, 448);
 });
+
+test("report heatmap dayAgentTokens extracts per-agent values and falls back to 0 when absent", () => {
+  const reportsSource = readFileSync(new URL("./ReportsSection.jsx", import.meta.url), "utf8");
+  const fnStart = reportsSource.indexOf("function dayAgentTokens(");
+  const fnEnd = reportsSource.indexOf("\n}\n", fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart);
+  const ctx = vm.createContext({});
+  vm.runInContext(reportsSource.slice(fnStart, fnEnd + 2), ctx);
+  const day = { date: "2026-12-10", tokens: 1200, byAgent: { codex: 800, claude: 400 } };
+  assert.equal(ctx.dayAgentTokens(day, "all"), 1200);
+  assert.equal(ctx.dayAgentTokens(day, "codex"), 800);
+  assert.equal(ctx.dayAgentTokens(day, "kimi"), 0);
+});
+
+test("quotaRemainingPercent clamps remaining share cleanly into 0..100", () => {
+  const quotaSource = readFileSync(new URL("./quotaView.jsx", import.meta.url), "utf8");
+  const fnStart = quotaSource.indexOf("export function quotaRemainingPercent(");
+  const fnEnd = quotaSource.indexOf("\n}\n", fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart);
+  const ctx = vm.createContext({});
+  vm.runInContext(
+    quotaSource.slice(fnStart, fnEnd + 2).replace("export function ", "function "),
+    ctx,
+  );
+  assert.equal(ctx.quotaRemainingPercent({ remainingPercent: 97 }), 97);
+  assert.equal(ctx.quotaRemainingPercent({ remainingPercent: -5 }), 0);
+  assert.equal(ctx.quotaRemainingPercent({ remainingPercent: 140 }), 100);
+  assert.equal(ctx.quotaRemainingPercent(null), 0);
+});
+
+test("costBucketState distinguishes unpriced-only buckets from zero-usage and priced buckets", () => {
+  const latestAppSource = readFileSync(new URL("./App.jsx", import.meta.url), "utf8");
+  const fnStart = latestAppSource.indexOf("function costBucketState(");
+  const fnEnd = latestAppSource.indexOf("\n}\n", fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart);
+  const ctx = vm.createContext({});
+  vm.runInContext(latestAppSource.slice(fnStart, fnEnd + 2), ctx);
+  const call = (input) => JSON.parse(JSON.stringify(ctx.costBucketState(input)));
+  assert.deepEqual(call({ usd: 0, unpricedTokens: 14_200 }), {
+    usd: 0,
+    unpricedTokens: 14_200,
+    unpricedOnly: true,
+  });
+  assert.deepEqual(call({ usd: 0, unpricedTokens: 0 }), {
+    usd: 0,
+    unpricedTokens: 0,
+    unpricedOnly: false,
+  });
+  assert.deepEqual(call({ usd: 4.5, unpricedTokens: 8_000 }), {
+    usd: 4.5,
+    unpricedTokens: 8_000,
+    unpricedOnly: false,
+  });
+});
+
+test("quotaRoundedPair keeps remaining and used integer percentages summing to 100", () => {
+  const quotaSource = readFileSync(new URL("./quotaView.jsx", import.meta.url), "utf8");
+  const remStart = quotaSource.indexOf("export function quotaRemainingPercent(");
+  const pairStart = quotaSource.indexOf("export function quotaRoundedPair(");
+  const pairEnd = quotaSource.indexOf("\n}\n", pairStart);
+  assert.ok(remStart >= 0 && pairStart > remStart && pairEnd > pairStart);
+  const snippet = quotaSource
+    .slice(remStart, pairEnd + 2)
+    .replaceAll("export function ", "function ");
+  const ctx = vm.createContext({});
+  vm.runInContext(snippet, ctx);
+  const half = JSON.parse(JSON.stringify(ctx.quotaRoundedPair({ remainingPercent: 96.5 })));
+  assert.deepEqual(half, { remaining: 97, used: 3 });
+  assert.equal(half.remaining + half.used, 100);
+  const full = JSON.parse(JSON.stringify(ctx.quotaRoundedPair({ remainingPercent: 100 })));
+  assert.deepEqual(full, { remaining: 100, used: 0 });
+  const zero = JSON.parse(JSON.stringify(ctx.quotaRoundedPair({ remainingPercent: 0 })));
+  assert.deepEqual(zero, { remaining: 0, used: 100 });
+});
+
+test("computeNiceAxisSplits yields non-zero bounded ticks for both low and high token scales", () => {
+  const plotSource = readFileSync(new URL("./UsagePlot.jsx", import.meta.url), "utf8");
+  const fnStart = plotSource.indexOf("function computeNiceAxisSplits(");
+  const fnEnd = plotSource.indexOf("\n}\n", fnStart);
+  assert.ok(fnStart >= 0 && fnEnd > fnStart);
+  const ctx = vm.createContext({});
+  vm.runInContext(plotSource.slice(fnStart, fnEnd + 2), ctx);
+  const low = JSON.parse(JSON.stringify(ctx.computeNiceAxisSplits(3_540)));
+  assert.ok(low.length >= 3);
+  assert.ok(low[low.length - 1] > 0 && low[low.length - 1] <= 3_540);
+  const tiny = JSON.parse(JSON.stringify(ctx.computeNiceAxisSplits(42)));
+  assert.ok(tiny.length >= 3);
+  assert.ok(tiny[tiny.length - 1] > 0 && tiny[tiny.length - 1] <= 42);
+  const high = JSON.parse(JSON.stringify(ctx.computeNiceAxisSplits(409_460)));
+  assert.ok(high.length >= 4);
+  assert.ok(high[high.length - 1] <= 409_460);
+});

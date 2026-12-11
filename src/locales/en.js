@@ -654,7 +654,8 @@ export default {
   "{count} 天": ({ count }) => `${count} ${count === 1 ? "day" : "days"}`,
   "近 7 天相对再前 7 天": "Last 7 days vs. the 7 days before",
   "该时间段内暂无可归属的项目用量。": "No project usage in this range.",
-  "近 26 周每日 token 用量热力图，颜色越深用量越大": "Daily token usage heatmap for the last 26 weeks. Darker means more usage",
+  "近 26 周每日 token 用量热力图，色阶越高用量越大":
+    "Daily token usage heatmap for the last 26 weeks; higher color intensity indicates higher usage",
   "暂无用量": "No usage",
   "少": "Less",
   "多": "More",
@@ -803,4 +804,35 @@ export default {
   "通过 agy usage 立即查询": "Query now via agy usage",
   "已从 agy usage 导入 {count} 个额度窗口。": ({ count }) =>
     `Imported ${count} quota ${Number(count) === 1 ? "window" : "windows"} from agy usage.`,
+
+  // Quota remaining alignment, cost mini-bars, and per-agent report heatmap
+  "剩余": "left",
+  "剩余 {percent}%": "{percent}% left",
+  "已用 {percent}% · {reset}": "{percent}% used · {reset}",
+  "{agent} 剩余": "{agent} left",
+  "当前时段": "Current hour",
+  "按时间桶的估算成本分布": "Estimated cost distribution by time bucket",
+  "按 Agent 筛选热力图": "Filter heatmap by agent",
+  "{agent} 近 26 周每日 token 用量热力图，色阶越高用量越大":
+    "Daily token heatmap for {agent} over the last 26 weeks; higher color intensity indicates higher usage",
+  "{count} 天活跃": ({ count }) => (Number(count) === 1 ? "1 active day" : `${count} active days`),
+
+  // Expanded Bento dashboard overview
+  "全部": "All",
+  "成本估算、Token 活动与模型分布": "Estimated cost, token activity, and model distribution",
+  "{period} · API 等价": "{period} · API equivalent",
+  "估算值 · 非账单": "Estimate · Not a bill",
+  "{tokens} tokens 无定价": "{tokens} unpriced tokens",
+  "{label} · 未计价（{tokens} tokens）": "{label} · Unpriced ({tokens} tokens)",
+  "{label} · {amount}（另有 {tokens} tokens 未计价）":
+    "{label} · {amount} (+ {tokens} unpriced tokens)",
+  "按时间桶的估算成本明细": "Estimated cost breakdown by time bucket",
+  "未计价（{tokens} tokens）": "Unpriced ({tokens} tokens)",
+  "{amount}（另有 {tokens} tokens 未计价）": "{amount} (+ {tokens} unpriced tokens)",
+  "Token 活动": "Token activity",
+  "近 26 周": "Last 26 weeks",
+  "完整报告": "Full report",
+  "正在读取近 26 周活动记录…": "Loading the last 26 weeks of activity…",
+  "本地账本读取失败，活动热力图暂不可用。":
+    "Couldn't read the local ledger. The activity heatmap is temporarily unavailable.",
 };
