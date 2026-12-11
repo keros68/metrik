@@ -16,6 +16,7 @@ import {
   getQoderCookieStatus,
   getResponseSpeedStatus,
   getSyncSettings,
+  refreshAntigravityCliQuota,
   removeSyncDevice,
   setAntigravityHook,
   setClaudeHook,
@@ -33,6 +34,7 @@ import {
   UI_SCALE_RANGE,
 } from "./windowClient";
 import { IS_LINUX, IS_MAC, IS_WINDOWS } from "./platform.js";
+import { claudeOauthStatusCopy } from "./quotaWindows.js";
 import { AGENT_META, agentIdsInDisplayOrder, AgentMark } from "./agentMeta.jsx";
 import {
   GLASS_INK_OPTIONS,
@@ -338,6 +340,52 @@ function AntigravityRefreshResult({ refresh, refreshError }) {
   );
 }
 
+function AntigravityCliUsageBlock({ onSnapshotRefresh }) {
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+
+  if (!isDesktop()) return null;
+
+  const queryNow = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const result = await refreshAntigravityCliQuota();
+      setFeedback({
+        tone: "success",
+        text: "已从 agy usage 导入 {count} 个额度窗口。",
+        params: { count: formatNumber(result?.windowCount || 0) },
+      });
+      await onSnapshotRefresh?.();
+    } catch (error) {
+      const message = typeof error === "string" ? error : error?.message || `${error}`;
+      setFeedback({ tone: "error", message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="settings-subsection">
+      <h3>{t("按需查询（agy usage）")}</h3>
+      <p className="settings-muted">
+        {t("仅使用 Antigravity 桌面客户端、未打开 CLI 交互会话时，可手动调用本机已安装的 agy usage --json 拉取一次官方额度。结果取自当前 CLI 登录账号（CLI 输出不含账号标识，未与桌面端自动关联），来源单独标为「CLI 按需查询」；查询失败时保留上次成功快照，不会在后台自动轮询。")}
+      </p>
+      <div className="settings-directory-row">
+        <button
+          type="button"
+          className="ledger-button ledger-button--secondary"
+          disabled={busy}
+          onClick={queryNow}
+        >
+          {busy ? t("正在查询 agy usage…") : t("通过 agy usage 立即查询")}
+        </button>
+      </div>
+      <FeedbackLine feedback={feedback} />
+    </div>
+  );
+}
+
 // OAuth 官方额度：读取 Claude Code 自己保存的登录凭据（显式 opt-in），
 // 直接查询账户级合并额度（含网页版消耗），不依赖终端状态栏。
 function ClaudeOauthBlock({ onSnapshotRefresh }) {
@@ -361,47 +409,42 @@ function ClaudeOauthBlock({ onSnapshotRefresh }) {
       <p className="settings-muted">
         {t("⚠️ 条款风险须知：Anthropic 2026 年 2 月更新的消费者条款禁止在第三方工具中使用 Claude 订阅的 OAuth 凭据。目前公开的封禁与拦截集中在借订阅做推理的第三方工具，未见只读用量查询被封号的案例， 但按条款字面本功能同样属于违规范围。若不愿承担此风险，可保持关闭，使用零凭据的状态栏钩子。")}
       </p>
-      {status && (
-        <>
-          <div className="settings-directory-row">
-            <button
-              type="button"
-              className={`ledger-button ${status.enabled ? "ledger-button--secondary" : "ledger-button--primary"}`}
-              disabled={busy || (!status.enabled && !status.credentialsPresent)}
-              onClick={() => toggle(!status.enabled)}
-            >
-              {status.enabled ? t("关闭直连") : t("开启直连")}
-            </button>
-          </div>
-          <dl className="settings-status">
-            <div>
-              <dt>{t("状态")}</dt>
-              <dd>
-                {!status.credentialsPresent
-                  ? t("本机未找到 Claude Code 登录凭据（先在终端运行 claude login）")
-                  : !status.scopeOk
-                    ? t("凭据缺少 user:profile 权限，开启后可能查询失败（可运行 claude login 重新登录）")
-                    : status.expired
-                      ? (status.enabled
-                        ? t("已开启 · 本地有效期记录已过，开启后仍由服务端确认一次")
-                        : t("未开启 · 本地有效期记录已过，开启后仍由服务端确认一次"))
-                      : status.enabled
-                        ? t("已开启 · 凭据可用")
-                        : t("未开启 · 凭据可用")}
-              </dd>
+      {status && (() => {
+        const copy = claudeOauthStatusCopy(status);
+        return (
+          <>
+            <div className="settings-directory-row">
+              <button
+                type="button"
+                className={`ledger-button ${status.enabled ? "ledger-button--secondary" : "ledger-button--primary"}`}
+                disabled={busy || (!status.enabled && !status.credentialsPresent)}
+                onClick={() => toggle(!status.enabled)}
+              >
+                {status.enabled ? t("关闭直连") : t("开启直连")}
+              </button>
             </div>
-            {/* 开关一切正常、却始终没有额度数字时，唯一能解释原因的就是这一行。 */}
-            {status.lastFailure && (
+            <dl className="settings-status">
               <div>
-                <dt>{t("最近失败")}</dt>
-                <dd>
-                  {status.lastFailure.message} · {formatSyncTime(status.lastFailure.atMs)}
-                </dd>
+                <dt>{t("本机登录")}</dt>
+                <dd>{copy.signIn}</dd>
               </div>
-            )}
-          </dl>
-        </>
-      )}
+              <div>
+                <dt>{t("直连状态")}</dt>
+                <dd>{copy.direct}</dd>
+              </div>
+              {/* 开关一切正常、直连却被拒绝或超时时，这里独立展示最近一次刷新结果。 */}
+              {status.lastFailure && (
+                <div>
+                  <dt>{t("最近刷新")}</dt>
+                  <dd>
+                    {status.lastFailure.message} · {formatSyncTime(status.lastFailure.atMs)}
+                  </dd>
+                </div>
+              )}
+            </dl>
+          </>
+        );
+      })()}
       <FeedbackLine feedback={feedback} />
     </div>
   );
@@ -1574,6 +1617,7 @@ export function SettingsSection({ onSnapshotRefresh, antigravityRefresh, antigra
               onSnapshotRefresh={onSnapshotRefresh}
               reloadKey={antigravityRefresh?.quota?.checkedAtMs}
             >
+              <AntigravityCliUsageBlock onSnapshotRefresh={onSnapshotRefresh} />
               <AntigravityRefreshResult refresh={antigravityRefresh} refreshError={antigravityRefreshError} />
             </HookCard>
             <QoderQuotaCard onSnapshotRefresh={onSnapshotRefresh} />

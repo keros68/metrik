@@ -1355,22 +1355,32 @@ fn query_snapshot_at_inner(
                     } else {
                         load_visible_agent_quota_windows(connection, agent, now_ms)?
                     };
-                    // 只在确实没有可用窗口时才带原因；有数字了就没什么好解释的。
-                    let note = if report.selection.contains(agent)
-                        && !windows.iter().any(|window| window.view.available)
-                    {
+                    let (note, note_at_ms) = if report.selection.contains(agent) {
                         match *agent {
-                            "claude" => claude_oauth::last_failure(connection)?
-                                .map(|failure| failure.message),
-                            "deepseek" if !installed.contains(agent) => Some(i18n::tr_in!(
-                                lang,
-                                "可在「设置 → 数据来源」配置 DeepSeek 官方 API Key。",
-                                "Set a DeepSeek API key in Settings → Data sources."
-                            )),
-                            _ => None,
+                            "claude" => {
+                                let failure = claude_quota_failure_note(connection, &windows)?;
+                                (
+                                    failure.as_ref().map(|item| item.message.clone()),
+                                    failure.map(|item| item.at_ms),
+                                )
+                            }
+                            "deepseek"
+                                if !installed.contains(agent)
+                                    && !windows.iter().any(|window| window.view.available) =>
+                            {
+                                (
+                                    Some(i18n::tr_in!(
+                                        lang,
+                                        "可在「设置 → 数据来源」配置 DeepSeek 官方 API Key。",
+                                        "Set a DeepSeek API key in Settings → Data sources."
+                                    )),
+                                    None,
+                                )
+                            }
+                            _ => (None, None),
                         }
                     } else {
-                        None
+                        (None, None)
                     };
                     let binding_window_key = crate::domain::binding_quota_window(&windows)
                         .map(|window| window.key.clone());
@@ -1379,6 +1389,7 @@ fn query_snapshot_at_inner(
                         binding_window_key,
                         windows,
                         note,
+                        note_at_ms,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -1780,6 +1791,21 @@ fn quota_candidate_is_better(
         <= current.view.age_minutes.unwrap_or(f64::INFINITY)
 }
 
+/// Claude 直连失败说明：完全没有可用窗口时用于解释缺席；显式开启 OAuth 直连后，
+/// 即使保留了上次成功的（或陈旧状态栏钩子的）窗口，也透出本次直连刷新失败原因。
+pub(crate) fn claude_quota_failure_note(
+    connection: &Connection,
+    windows: &[crate::domain::AgentQuotaWindow],
+) -> Result<Option<claude_oauth::ClaudeOauthFailure>> {
+    let has_available = windows.iter().any(|window| window.view.available);
+    let oauth_enabled = storage::get_flag(connection, claude_oauth::SETTING_KEY)?;
+    if !has_available || oauth_enabled {
+        claude_oauth::last_failure(connection)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Kimi Code 与 kimi-desktop 是同一可见额度身份。内部仍分桶拉取和缓存，
 /// 输出快照时按窗口键合并：重复窗口取当前更可靠/更新的一份，月度周期保留。
 /// 桌面快照与 `--quota-json` CLI 共用，保证两条出口对同一账本读出同一份窗口。
@@ -1839,6 +1865,7 @@ fn quota_view_from_row(
             .filter(|value| *value > now)
             .map(|value| (value - now) as f64 / 60_000.0),
         age_minutes: Some(age_minutes),
+        collected_at_ms: (collected_at_ms > 0).then_some(collected_at_ms),
         stale: age_minutes > stale_after_minutes || reset_expired,
         reset_expired,
         source_label: source,
@@ -1864,6 +1891,7 @@ fn load_quota(connection: &Connection, adapter_id: &str, window_key: &str) -> Re
             remaining_percent: 0.0,
             resets_in_minutes: None,
             age_minutes: None,
+            collected_at_ms: None,
             stale: false,
             reset_expired: false,
             source_label: "暂无可靠来源".into(),
@@ -4404,6 +4432,11 @@ mod tests {
         assert!(quota.available);
         assert!(quota.stale);
         assert!(!quota.reset_expired);
+        assert_eq!(quota.source_label, claude_hook::SOURCE_LABEL);
+        assert_eq!(
+            quota.collected_at_ms,
+            Some(now - crate::statusline::MAX_SNAPSHOT_AGE_MS - 1)
+        );
     }
 
     #[test]

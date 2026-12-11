@@ -1631,6 +1631,19 @@ async fn set_antigravity_hook(
     .await
 }
 
+#[tauri::command]
+async fn refresh_antigravity_cli_quota(
+    state: State<'_, AppState>,
+) -> Result<antigravity_hook::AntigravityCliUsageResult, String> {
+    let database_path = state.database_path.clone();
+    run_blocking(move || {
+        let samples =
+            antigravity_hook::fetch_cli_usage_samples(std::time::Duration::from_secs(20))?;
+        quota::import_antigravity_cli_usage(&database_path, &samples)
+    })
+    .await
+}
+
 /// 完整视图在 macOS 是带原生标题栏的独立窗口：用户手动选择明暗、且与系统相反时，
 /// 让原生标题栏跟随内容主题（"自动"传 None，交回系统决定，与内容一致）。
 /// Windows 的完整视图无边框、无原生标题栏，无需处理，这里对其它平台是 no-op。
@@ -3249,6 +3262,7 @@ pub fn run() {
             set_claude_hook,
             antigravity_hook_status,
             set_antigravity_hook,
+            refresh_antigravity_cli_quota,
             claude_oauth_status,
             set_claude_oauth,
             cursor_usage_status,

@@ -1394,7 +1394,7 @@ export function CompactWidget({
                   className={`widget-agent ${severity ? `widget-agent--${severity}` : ""}`}
                   key={agentId}
                   style={{ "--quota-accent": meta.accent }}
-                  title={compactQuotaTooltip(agentId, windows)}
+                  title={compactQuotaTooltip(agentId, windows, entry.note)}
                 >
                   <i className="widget-agent-accent" style={{ backgroundColor: meta.accent }} aria-hidden="true" />
                   <AgentMark agentId={agentId} />

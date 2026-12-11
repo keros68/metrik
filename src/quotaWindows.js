@@ -1,4 +1,4 @@
-import { t } from "./i18n.js";
+import { formatDateTime, t } from "./i18n.js";
 
 /// 一个 Agent 可以同时受几个额度窗口约束（5 小时 / 每周 / 月度）。卡片行和
 /// 胶囊格只有一个数字的位置，这个文件决定该显示哪一个。
@@ -97,4 +97,100 @@ export function formatReset(minutes) {
     return t("{days} 天 {hours} 小时", { days, hours });
   }
   return t("{hours} 小时 {minutes} 分", { hours: Math.floor(total / 60), minutes: total % 60 });
+}
+
+const QUOTA_SOURCE_LABELS = {
+  "statusLine 钩子": "状态栏钩子",
+  "官方配额（OAuth）": "OAuth 直连",
+  "Antigravity CLI statusLine 钩子": "CLI 状态栏钩子",
+  "Antigravity CLI (agy usage)": "CLI 按需查询 (agy usage)",
+  "Codex app-server": "app-server",
+  "Cursor 官方配额": "Cursor 仪表盘",
+  "Grok CLI 日志配额快照": "Grok CLI 日志",
+  "Grok Bot 官方配额": "Grok Bot 接口",
+  "Qoder 官方配额": "Qoder 仪表盘",
+  "WorkBuddy 官方配额": "WorkBuddy 接口",
+  "GLM 官方配额": "GLM 接口",
+  "Kimi 官方配额": "Kimi 接口",
+  "kimi-desktop": "Kimi Work",
+  "kimi-code": "Kimi Code",
+  "OpenCode Go 官方配额": "OpenCode Go 接口",
+  "DeepSeek 官方余额": "DeepSeek 余额接口",
+  "演示配额": "演示数据",
+};
+
+export function quotaSourceName(sourceLabel) {
+  if (!sourceLabel || sourceLabel === "暂无可靠来源") return "";
+  const mapped = QUOTA_SOURCE_LABELS[sourceLabel];
+  return mapped ? t(mapped) : sourceLabel;
+}
+
+export function formatQuotaCollectedAt(collectedAtMs) {
+  if (!Number.isFinite(collectedAtMs) || collectedAtMs <= 0) return "";
+  const date = new Date(collectedAtMs);
+  if (Number.isNaN(date.getTime())) return "";
+  return formatDateTime(date, {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+export function formatQuotaAge(minutes) {
+  if (!Number.isFinite(minutes) || minutes < 1) return t("刚刚");
+  if (minutes < 60) return t("{count} 分钟前", { count: Math.round(minutes) });
+  if (minutes < 1440) return t("{count} 小时前", { count: Math.floor(minutes / 60) });
+  return t("{count} 天前", { count: Math.floor(minutes / 1440) });
+}
+
+export function quotaProvenance(quota) {
+  if (!quota?.available) return t("暂无可靠来源");
+  if (quota.quality === "demo") return t("演示数据");
+  const source = quotaSourceName(quota.sourceLabel);
+  const time = formatQuotaCollectedAt(quota.collectedAtMs);
+  if (quota.resetExpired) {
+    if (source && time) return t("{source} · 已过期（采集于 {time}）", { source, time });
+    if (time) return t("已过期 · 采集于 {time}", { time });
+    return t("已重置 · 等待刷新");
+  }
+  if (quota.stale) {
+    if (source && time) return t("{source} · 陈旧（采集于 {time}）", { source, time });
+    if (time) return t("陈旧 · 采集于 {time}", { time });
+    return t("官方快照 · {age}", { age: formatQuotaAge(quota.ageMinutes) });
+  }
+  if (quota.quality === "official_snapshot") {
+    if (source && time) return t("{source} · {time}", { source, time });
+    if (source) return t("{source} · {age}", { source, age: formatQuotaAge(quota.ageMinutes) });
+    return t("官方快照 · {age}", { age: formatQuotaAge(quota.ageMinutes) });
+  }
+  if (source && time) return t("{source} · {time}", { source, time });
+  if (source) return t("{source} · 实时", { source });
+  return t("官方 · 实时");
+}
+
+export function quotaRefreshNote(entry) {
+  if (!entry?.note) return "";
+  const time = formatQuotaCollectedAt(entry.noteAtMs);
+  return time
+    ? t("本次刷新：{note}（{time}）", { note: entry.note, time })
+    : t("本次刷新：{note}", { note: entry.note });
+}
+
+export function claudeOauthStatusCopy(status) {
+  if (!status) return null;
+  const signIn = !status.credentialsPresent
+    ? t("本机未找到 Claude Code 登录凭据（先在终端运行 claude login）")
+    : !status.scopeOk
+      ? t("已登录 · 凭据缺少 user:profile 权限（可运行 claude login 重新登录）")
+      : status.expired
+        ? t("已登录 · 本地有效期记录已过，由服务端在请求时确认")
+        : t("已登录 · 本机凭据含 user:profile 权限");
+  const direct = !status.enabled
+    ? t("未开启 · 当前仅使用状态栏钩子")
+    : status.lastFailure
+      ? t("已开启 · 最近一次直连未成功，保留最后成功快照")
+      : t("已开启 · 直连正常");
+  return { signIn, direct };
 }

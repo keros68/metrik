@@ -5,9 +5,12 @@ import { setLanguageSetting } from "./i18n.js";
 import {
   QUOTA_LOW_REMAINING,
   bindingWindow,
+  claudeOauthStatusCopy,
   entryBindingWindow,
   formatReset,
   isBalanceWindow,
+  quotaProvenance,
+  quotaRefreshNote,
 } from "./quotaWindows.js";
 
 /// 造一个窗口；顺序按后端的 quota_window_rank（five_hour → seven_day → 月度）。
@@ -182,6 +185,87 @@ test("重置倒计时的英文写法", async () => {
     assert.equal(formatReset(61.2), "1h 1m");
     assert.equal(formatReset(2 * 1440 + 90), "2d 1h");
     assert.equal(formatReset(Number.NaN), "Unavailable");
+  } finally {
+    await setLanguageSetting("zh");
+  }
+});
+
+test("Claude OAuth 403 时保留旧 statusLine 快照，并分开展示来源、最后采集时间、登录状态与本次刷新结果", async () => {
+  const collectedAtMs = Date.UTC(2026, 11, 4, 12, 15, 0);
+  const failedAtMs = Date.UTC(2026, 11, 11, 7, 30, 0);
+  const staleHookView = {
+    available: true,
+    remainingPercent: 72,
+    resetsInMinutes: 120,
+    ageMinutes: 180,
+    collectedAtMs,
+    stale: true,
+    resetExpired: false,
+    sourceLabel: "statusLine 钩子",
+    quality: "official_snapshot",
+  };
+  const expiredHookView = {
+    ...staleHookView,
+    resetsInMinutes: null,
+    resetExpired: true,
+  };
+  assert.match(quotaProvenance(staleHookView), /^状态栏钩子 · 陈旧（采集于 /);
+  assert.match(quotaProvenance(expiredHookView), /^状态栏钩子 · 已过期（采集于 /);
+
+  const note = quotaRefreshNote({
+    note: "Claude 直连用量接口拒绝访问（HTTP 403），回落到状态栏钩子",
+    noteAtMs: failedAtMs,
+  });
+  assert.match(note, /^本次刷新：Claude 直连用量接口拒绝访问（HTTP 403），回落到状态栏钩子（/);
+
+  const statusCopy = claudeOauthStatusCopy({
+    enabled: true,
+    credentialsPresent: true,
+    scopeOk: true,
+    expired: false,
+    lastFailure: {
+      atMs: failedAtMs,
+      message: "Claude 直连用量接口拒绝访问（HTTP 403），回落到状态栏钩子",
+    },
+  });
+  assert.equal(statusCopy.signIn, "已登录 · 本机凭据含 user:profile 权限");
+  assert.equal(statusCopy.direct, "已开启 · 最近一次直连未成功，保留最后成功快照");
+
+  await setLanguageSetting("en");
+  try {
+    assert.match(quotaProvenance(staleHookView), /^statusLine hook · Stale \(collected /);
+    const enStatus = claudeOauthStatusCopy({
+      enabled: true,
+      credentialsPresent: true,
+      scopeOk: true,
+      expired: false,
+      lastFailure: { atMs: failedAtMs, message: "The Claude direct usage endpoint rejected access (HTTP 403); falling back to the statusLine hook" },
+    });
+    assert.equal(enStatus.signIn, "Signed in · Local credentials include user:profile");
+    assert.equal(enStatus.direct, "On · Latest direct request failed; keeping the last successful snapshot");
+  } finally {
+    await setLanguageSetting("zh");
+  }
+});
+
+test("Antigravity CLI 按需查询（agy usage）单独标注来源并与 statusLine 钩子区分", async () => {
+  const collectedAtMs = Date.UTC(2026, 11, 11, 8, 30, 0);
+  const cliUsageView = {
+    available: true,
+    remainingPercent: 47.96,
+    resetsInMinutes: 3_600,
+    ageMinutes: 1,
+    collectedAtMs,
+    stale: false,
+    resetExpired: false,
+    sourceLabel: "Antigravity CLI (agy usage)",
+    quality: "official_snapshot",
+  };
+  assert.match(quotaProvenance(cliUsageView), /^CLI 按需查询 \(agy usage\) · /);
+
+  await setLanguageSetting("en");
+  try {
+    assert.match(quotaProvenance(cliUsageView), /^CLI on-demand \(agy usage\) · /);
   } finally {
     await setLanguageSetting("zh");
   }

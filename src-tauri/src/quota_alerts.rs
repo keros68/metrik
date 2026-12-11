@@ -114,6 +114,7 @@ mod tests {
             agent: "codex".into(),
             binding_window_key: Some("primary".into()),
             note: None,
+            note_at_ms: None,
             windows: vec![AgentQuotaWindow {
                 key: "primary".into(),
                 label: "Session".into(),
@@ -122,6 +123,7 @@ mod tests {
                     remaining_percent: remaining,
                     resets_in_minutes: Some(60.0),
                     age_minutes: Some(0.0),
+                    collected_at_ms: None,
                     stale: false,
                     reset_expired: false,
                     source_label: "Codex app-server".into(),
