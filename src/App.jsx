@@ -133,7 +133,7 @@ import {
 } from "./widgets.jsx";
 import { feedbackText, SettingsSection } from "./SettingsSection.jsx";
 import { UsageSection } from "./UsageSection.jsx";
-import { ReportsSection } from "./ReportsSection.jsx";
+import { ActivityHeatmapGrid, computeHeatmapStats, ReportsSection } from "./ReportsSection.jsx";
 
 const UsagePlot = lazy(() =>
   import("./UsagePlot").then((module) => ({ default: module.UsagePlot })),
@@ -263,8 +263,62 @@ const TOKEN_COMPONENTS = [
 
 const MODEL_PREVIEW_COUNT = 6;
 
-// Token 构成 + 模型分布：都来自本地账本的精确解析（processed 口径，非账单）。
-function BreakdownSection({ snapshot, selectedAgent, onOpenModelSpeed }) {
+function OverviewTopbar({
+  snapshot,
+  selectedAgent,
+  onSelectAgent,
+  widgetAgents,
+  period,
+  onPeriodChange,
+}) {
+  const dataUnavailable = snapshot.pending || snapshot.loadError;
+  const chosen = new Set(widgetAgents);
+  const pillAgents = [...snapshot.agents]
+    .filter(
+      (agent) =>
+        dataUnavailable ||
+        chosen.has(agent.id) ||
+        agent.tokens > 0 ||
+        agent.id === selectedAgent,
+    )
+    .sort((left, right) => right.tokens - left.tokens);
+
+  return (
+    <div className="bento-topbar">
+      <div className="bento-agent-pills" role="group" aria-label={t("按 Agent 筛选")}>
+        <button
+          type="button"
+          className={`bento-agent-pill ${selectedAgent === "all" ? "is-selected" : ""}`}
+          aria-pressed={selectedAgent === "all"}
+          onClick={() => onSelectAgent("all")}
+        >
+          <span>{t("全部")}</span>
+        </button>
+        {pillAgents.map((agent) => {
+          const meta = AGENT_META[agent.id];
+          if (!meta) return null;
+          const isSelected = selectedAgent === agent.id;
+          return (
+            <button
+              type="button"
+              key={agent.id}
+              className={`bento-agent-pill ${isSelected ? "is-selected" : ""}`}
+              style={{ "--pill-accent": meta.accent }}
+              aria-pressed={isSelected}
+              onClick={() => onSelectAgent(isSelected ? "all" : agent.id)}
+            >
+              <AgentMark agentId={agent.id} />
+              <span>{meta.label}</span>
+            </button>
+          );
+        })}
+      </div>
+      <PeriodControl period={period} onChange={onPeriodChange} />
+    </div>
+  );
+}
+
+function TokenCompositionInline({ snapshot, selectedAgent }) {
   const scopedAgents = selectedAgent === "all"
     ? snapshot.agents
     : snapshot.agents.filter((agent) => agent.id === selectedAgent);
@@ -273,6 +327,46 @@ function BreakdownSection({ snapshot, selectedAgent, onOpenModelSpeed }) {
     value: scopedAgents.reduce((sum, agent) => sum + Number(agent[component.key] || 0), 0),
   }));
   const componentTotal = components.reduce((sum, component) => sum + component.value, 0);
+  if (componentTotal <= 0) return null;
+
+  return (
+    <div className="bento-comp-inline" aria-label={t("Token 构成")}>
+      <div className="comp-bar" role="img" aria-label={t("按处理类型的 token 构成比例")}>
+        {components.filter((component) => component.value > 0).map((component) => (
+          <i
+            key={component.key}
+            style={{
+              width: `${(component.value / componentTotal) * 100}%`,
+              backgroundColor: component.color,
+            }}
+          />
+        ))}
+      </div>
+      <ul className="bento-comp-chips">
+        {components.map((component) => (
+          <li key={component.key}>
+            <i style={{ backgroundColor: component.color }} aria-hidden="true" />
+            <span>{t(component.label)}</span>
+            <em>{compactTokens(component.value)}</em>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function costBucketState(point) {
+  const usd = Number(point?.usd || 0);
+  const unpricedTokens = Number(point?.unpricedTokens || 0);
+  return {
+    usd,
+    unpricedTokens,
+    unpricedOnly: usd <= 0 && unpricedTokens > 0,
+  };
+}
+
+// 成本估算通栏卡 + 近 26 周 Token 活动热力图 + 模型分布：均属本地已解析口径，与右栏官方配额物理分卡。
+function BreakdownSection({ snapshot, report, selectedAgent, onOpenModelSpeed, onOpenReports }) {
   const [showAllModels, setShowAllModels] = useState(false);
   const scopedModels = (snapshot.models || [])
     .filter((entry) => selectedAgent === "all" || entry.agent === selectedAgent);
@@ -290,65 +384,208 @@ function BreakdownSection({ snapshot, selectedAgent, onOpenModelSpeed }) {
     : [];
   const scopedUsd = costRows.reduce((sum, row) => sum + row.usd, 0);
   const scopedUnpriced = costRows.reduce((sum, row) => sum + row.unpricedTokens, 0);
+  const scopedUnpricedOnly = scopedUsd <= 0 && scopedUnpriced > 0;
+  const costBuckets = (cost?.series || []).map((point) => ({
+    label: point.label,
+    usd: selectedAgent === "all"
+      ? Number(point.usd || 0)
+      : Number(point.byAgent?.[selectedAgent] || 0),
+    unpricedTokens: selectedAgent === "all"
+      ? Number(point.unpricedTokens || 0)
+      : Number(point.unpricedByAgent?.[selectedAgent] || 0),
+  }));
+  const costBucketMax = Math.max(...costBuckets.map((point) => point.usd), 0);
+  const hasAnyCostActivity = costBucketMax > 0 || costBuckets.some((point) => point.unpricedTokens > 0);
+  const latestCostBucket = costBuckets.length > 0 ? costBuckets[costBuckets.length - 1] : null;
+  const latestCostState = costBucketState(latestCostBucket);
+  const costBarAccent = selectedAgent !== "all"
+    ? (AGENT_META[selectedAgent]?.accent || "var(--blue)")
+    : "var(--blue)";
+  const periodLabel = t(PERIODS.find((item) => item.id === snapshot.period)?.label);
 
-  if (!componentTotal && !scopedModels.length && !costRows.length) return null;
+  const reportReady = report?.status === "ready" && report.data && !report.data.loadError;
+  const heatmapStats = useMemo(
+    () => (reportReady ? computeHeatmapStats(report.data.days, selectedAgent) : null),
+    [reportReady, report, selectedAgent],
+  );
 
   return (
-    <section className="breakdown-stack" aria-label={t("Token 构成、模型分布与成本估算")}>
-      {(componentTotal > 0 || costRows.length > 0) && (
-        <div className="breakdown-grid">
-          {componentTotal > 0 && (
-            <article className="breakdown-card">
-              <h2>{t("Token 构成")}</h2>
-              <div className="comp-bar" role="img" aria-label={t("按处理类型的 token 构成比例")}>
-                {components.filter((component) => component.value > 0).map((component) => (
-                  <i
-                    key={component.key}
-                    style={{
-                      width: `${(component.value / componentTotal) * 100}%`,
-                      backgroundColor: component.color,
-                    }}
-                  />
-                ))}
-              </div>
-              <ul className="comp-legend">
-                {components.map((component) => (
-                  <li key={component.key}>
-                    <i style={{ backgroundColor: component.color }} aria-hidden="true" />
-                    <span>{t(component.label)}</span>
-                    <em>{compactTokens(component.value)} · {((component.value / componentTotal) * 100).toFixed(1)}%</em>
-                  </li>
-                ))}
-              </ul>
-            </article>
-          )}
-          {costRows.length > 0 && (
-            <article className="breakdown-card">
-              <h2>{t("成本估算")}</h2>
-              <p className="cost-total">
-                <strong>
-                  <span className="cost-currency">$</span>
-                  {formatUsd(scopedUsd).slice(1)}
-                </strong>
-                <span>{t("本周期 · API 等价")}</span>
-              </p>
-              <ul className="comp-legend">
-                {costRows.map((row) => (
-                  <li key={row.agent}>
-                    <i style={{ backgroundColor: AGENT_META[row.agent]?.accent || "#74767a", borderRadius: "50%" }} aria-hidden="true" />
-                    <span>{AGENT_META[row.agent]?.label || row.agent}</span>
-                    <em>{row.usd > 0 ? formatUsd(row.usd) : t("未计价")}</em>
-                  </li>
-                ))}
-              </ul>
-              <p className="cost-note">
-                {t("按公开 API 价格（{date}）折算，非账单。", { date: cost.pricingAsOf })}
-                {scopedUnpriced > 0 ? t("另有 {tokens} tokens 因无可靠定价未计入。", { tokens: compactTokens(scopedUnpriced) }) : ""}
-              </p>
-            </article>
-          )}
-        </div>
+    <section className="breakdown-stack" aria-label={t("成本估算、Token 活动与模型分布")}>
+      {costRows.length > 0 && (
+        <article className="breakdown-card bento-cost-strip">
+          <div className="bento-cost-body">
+            <div className="bento-cost-primary">
+              <span className="bento-card-label">{t("成本估算")}</span>
+              {scopedUnpricedOnly ? (
+                <>
+                  <strong className="bento-cost-amount bento-cost-amount--unpriced">{t("未计价")}</strong>
+                  <small className="bento-cost-sub">
+                    {t("{tokens} tokens 无定价", { tokens: compactTokens(scopedUnpriced) })}
+                  </small>
+                </>
+              ) : (
+                <>
+                  <strong className="bento-cost-amount">
+                    <span className="cost-currency">US$</span>
+                    {formatUsd(scopedUsd).slice(1)}
+                  </strong>
+                  <small className="bento-cost-sub">{t("{period} · API 等价", { period: periodLabel })}</small>
+                </>
+              )}
+            </div>
+
+            {costBuckets.length > 0 && hasAnyCostActivity ? (
+              <>
+                <div
+                  className="cost-bars cost-bars--strip"
+                  style={{ "--cost-bar-count": costBuckets.length, "--cost-bar-accent": costBarAccent }}
+                  role="img"
+                  aria-label={t("按时间桶的估算成本分布")}
+                >
+                  {costBuckets.map((point, index) => {
+                    const state = costBucketState(point);
+                    const ratio = state.usd > 0 && costBucketMax > 0 ? Math.max(0.07, state.usd / costBucketMax) : 0;
+                    const barClass = state.usd > 0
+                      ? "cost-bar"
+                      : state.unpricedOnly
+                        ? "cost-bar cost-bar--unpriced"
+                        : "cost-bar cost-bar--empty";
+                    const barTitle = state.unpricedOnly
+                      ? t("{label} · 未计价（{tokens} tokens）", {
+                        label: point.label,
+                        tokens: compactTokens(state.unpricedTokens),
+                      })
+                      : state.unpricedTokens > 0
+                        ? t("{label} · {amount}（另有 {tokens} tokens 未计价）", {
+                          label: point.label,
+                          amount: `US${formatUsd(state.usd)}`,
+                          tokens: compactTokens(state.unpricedTokens),
+                        })
+                        : `${point.label} · US${formatUsd(state.usd)}`;
+                    return (
+                      <span
+                        key={`${point.label}-${index}`}
+                        className={barClass}
+                        title={barTitle}
+                      >
+                        <i style={state.usd > 0 ? { height: `${Math.round(ratio * 100)}%` } : undefined} />
+                      </span>
+                    );
+                  })}
+                </div>
+                <div className="sr-only">
+                  <table>
+                    <caption>{t("按时间桶的估算成本明细")}</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">{t("时间")}</th>
+                        <th scope="col">{t("成本估算")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {costBuckets.map((point, index) => {
+                        const state = costBucketState(point);
+                        const cellText = state.unpricedOnly
+                          ? t("未计价（{tokens} tokens）", { tokens: compactTokens(state.unpricedTokens) })
+                          : state.unpricedTokens > 0
+                            ? t("{amount}（另有 {tokens} tokens 未计价）", {
+                              amount: `US${formatUsd(state.usd)}`,
+                              tokens: compactTokens(state.unpricedTokens),
+                            })
+                            : `US${formatUsd(state.usd)}`;
+                        return (
+                          <tr key={`${point.label}-${index}`}>
+                            <th scope="row">{point.label}</th>
+                            <td>{cellText}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            ) : (
+              <div className="bento-cost-spark-empty" aria-hidden="true" />
+            )}
+
+            <div className="bento-cost-recent">
+              <span className="bento-card-label">
+                {snapshot.period === "today" ? t("当前时段") : t("今日")}
+              </span>
+              {latestCostState.unpricedOnly ? (
+                <>
+                  <strong className="bento-cost-recent-amount">{t("未计价")}</strong>
+                  <small className="bento-cost-sub">
+                    {t("{tokens} tokens 无定价", { tokens: compactTokens(latestCostState.unpricedTokens) })}
+                  </small>
+                </>
+              ) : (
+                <>
+                  <strong className="bento-cost-recent-amount">
+                    US{formatUsd(latestCostState.usd)}
+                  </strong>
+                  <small className="bento-cost-sub">{t("估算值 · 非账单")}</small>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="bento-cost-foot">
+            <ul className="bento-cost-agents">
+              {costRows.map((row) => (
+                <li key={row.agent}>
+                  <i style={{ backgroundColor: AGENT_META[row.agent]?.accent || "#74767a" }} aria-hidden="true" />
+                  <span>{AGENT_META[row.agent]?.label || row.agent}</span>
+                  <em>{row.usd > 0 ? formatUsd(row.usd) : t("未计价")}</em>
+                </li>
+              ))}
+            </ul>
+            <p className="cost-note">
+              {t("按公开 API 价格（{date}）折算，非账单。", { date: cost.pricingAsOf })}
+              {scopedUnpriced > 0 ? t("另有 {tokens} tokens 因无可靠定价未计入。", { tokens: compactTokens(scopedUnpriced) }) : ""}
+            </p>
+          </div>
+        </article>
       )}
+
+      <article className="breakdown-card bento-heatmap-card" aria-label={t("Token 活动")}>
+        <div className="breakdown-card-head">
+          <div className="bento-title-group">
+            <h2>{t("Token 活动")}</h2>
+            <span className="bento-scope-tag">
+              {selectedAgent === "all"
+                ? t("近 26 周")
+                : `${AGENT_META[selectedAgent]?.label || selectedAgent} · ${t("近 26 周")}`}
+            </span>
+          </div>
+          <div className="bento-heatmap-meta">
+            {heatmapStats && (
+              <span className="bento-heatmap-stat">
+                {compactTokens(heatmapStats.totalTokens)} tokens · {t("{count} 天活跃", { count: heatmapStats.activeDays })}
+              </span>
+            )}
+            <button type="button" className="breakdown-link" onClick={onOpenReports}>
+              <span>{t("完整报告")}</span>
+              <CaretRight size={12} weight="bold" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+        {!report || report.status === "loading" ? (
+          <p className="cost-note">{t("正在读取近 26 周活动记录…")}</p>
+        ) : !report.data || report.data.loadError ? (
+          <p className="cost-note">{t("本地账本读取失败，活动热力图暂不可用。")}</p>
+        ) : (
+          <ActivityHeatmapGrid
+            days={report.data.days}
+            agentId={selectedAgent}
+            monthsPosition="bottom"
+            showFooterSummary={false}
+            className="heatmap-block--bento"
+            stats={heatmapStats}
+          />
+        )}
+      </article>
+
       {scopedModels.length > 0 && (
         <article className="breakdown-card breakdown-card--models">
           <div className="breakdown-card-head">
@@ -422,6 +659,15 @@ function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widg
   const dataUnavailable = snapshot.pending || snapshot.loadError;
   const partial = snapshotIsPartial(snapshot);
   const chosen = new Set(widgetAgents);
+  const quotaCardRefs = useRef({});
+  const hasSelectedQuotaCard = selectedAgent !== "all" && chosen.has(selectedAgent) && Boolean(AGENT_META[selectedAgent]);
+  useEffect(() => {
+    if (!hasSelectedQuotaCard) return;
+    quotaCardRefs.current[selectedAgent]?.scrollIntoView?.({
+      block: "nearest",
+      behavior: "smooth",
+    });
+  }, [hasSelectedQuotaCard, selectedAgent]);
   // 侧栏两块都只留用户勾选的 Agent，外加本周期确有用量的。勾选的含义是「即使
   // 为 0 也留一行」，有用量则一律不藏——否则装了七个 Agent 的机器上半屏都是
   // "0 tokens 0.0%" 的死行，而单靠勾选又会把真实用量从统计软件里抹掉。
@@ -442,7 +688,10 @@ function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widg
     .sort((left, right) => right.tokens - left.tokens);
   return (
     <aside className="inspector" aria-label={t("配额与 Agent 明细")}>
-      <div className="quota-groups" aria-label={t("各 Agent 官方配额")}>
+      <div
+        className={`quota-groups ${hasSelectedQuotaCard ? "quota-groups--filtered" : ""}`}
+        aria-label={t("各 Agent 官方配额")}
+      >
         {/* 严格按勾选，顺序即勾选顺序。配额卡是实时状态而非历史用量，没勾就
             不该冒出来——哪怕它确有官方额度来源。勾了但没有来源的仍占一行，
             "暂无可靠来源"本身是有效信息。 */}
@@ -458,8 +707,14 @@ function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widg
               Math.abs((window.view.collectedAtMs || 0) - (provenanceView.collectedAtMs || 0)) >= 60_000,
           );
           const refreshNote = hasData ? quotaRefreshNote(entry) : "";
+          const isSelectedCard = selectedAgent === agentId;
           return (
-            <section className="quota-group" key={agentId}>
+            <section
+              ref={(node) => { quotaCardRefs.current[agentId] = node; }}
+              className={`quota-group ${isSelectedCard ? "quota-group--selected" : ""}`}
+              style={{ "--quota-accent": AGENT_META[agentId].accent }}
+              key={agentId}
+            >
               <header>
                 <strong>{AGENT_META[agentId].label}</strong>
                 <small title={hasData ? quotaProvenance(provenanceView) : entry.note || undefined}>
@@ -861,11 +1116,11 @@ export function App() {
       return next;
     });
   }, []);
-  // 大窗口（主面板）暗色主题：自动 / 亮 / 暗三态，默认跟随系统。
+  // 大窗口（主面板）主题：未手动选择时默认进入深色 Bento 风格；用户选择自动/亮/暗后持久化。
   // 仅作用于主面板；紧凑小插件的玻璃/浅色外观不受此设置影响。
   const [theme, setTheme] = useState(() => {
     const stored = localStorage.getItem("metrik:theme");
-    return stored === "light" || stored === "dark" ? stored : "auto";
+    return stored === "light" || stored === "dark" || stored === "auto" ? stored : "dark";
   });
   const handleThemeChange = useCallback((next) => {
     setTheme(next);
@@ -1756,18 +2011,21 @@ export function App() {
     setActiveNav(next);
   };
 
-  // 报告只读账本、不触发扫描；进入报告页时（重新）加载。
+  // 报告只读账本、不触发扫描；总览 Bento 热力图与报告页共用同一份 26 周数据。
+  // 后台 400ms 快速补齐历史索引期间将刷新键固定为 "indexing"，首屏发起的请求不会被后续 400ms
+  // 快照跳变触发 cleanup 取消；待 indexing 归零后刷新键切换为真实 generatedAt，自动补刷一次。
+  const reportRefreshKey = indexing ? "indexing" : (snapshot.generatedAt || "initial");
   useEffect(() => {
-    if (activeNav !== "reports" || viewMode !== "expanded") return;
+    if ((activeNav !== "reports" && activeNav !== "overview") || viewMode !== "expanded") return;
     let cancelled = false;
-    setReport({ status: "loading", data: null });
+    setReport((current) => (current?.status === "ready" ? current : { status: "loading", data: null }));
     getUsageReport().then((data) => {
       if (!cancelled) setReport({ status: "ready", data });
     });
     return () => {
       cancelled = true;
     };
-  }, [activeNav, viewMode]);
+  }, [activeNav, viewMode, reportRefreshKey]);
 
   // 用量页只读账本；项目与会话同批加载，规则变更后整体重载。
   useEffect(() => {
@@ -2041,75 +2299,106 @@ export function App() {
 
         {activeNav === "overview" ? (
           <>
-            <PeriodControl period={period} onChange={setPeriod} />
-            <main className="dashboard">
-              <header className="hero-copy">
-                <span className="section-kicker">{t(PERIODS.find((item) => item.id === snapshot.period)?.label)}</span>
-                <div className="metric-line" aria-live="polite" aria-atomic="true">
-                  <h1>{visibleUsageUnavailable ? "--" : compactTokens(visibleTokens)}</h1>
-                  <span>tokens</span>
-                </div>
-                <p className="comparison">
-                  {switchingPeriod ? (
-                    <>
-                      <ClockCounterClockwise size={22} weight="light" aria-hidden="true" />
-                      {t("正在统计{period}数据，暂显示{shown}", {
-                        period: t(PERIODS.find((item) => item.id === period)?.label),
-                        shown: t(PERIODS.find((item) => item.id === snapshot.period)?.label),
-                      })}
-                    </>
-                  ) : snapshot.pending ? (
-                    <>
-                      <ClockCounterClockwise size={22} weight="light" aria-hidden="true" />
-                      {t("正在建立本地索引，窗口仍可操作")}
-                    </>
-                  ) : snapshot.loadError ? (
-                    <>
-                      <ClockCounterClockwise size={22} weight="light" aria-hidden="true" />
-                      {t("本地数据读取失败，未显示演示数字")}
-                    </>
-                  ) : selectedAgent !== "all" ? (
-                    <>
-                      <FunnelSimple size={22} weight="light" aria-hidden="true" />
-                      {t("仅显示 {agent} 用量", { agent: AGENT_META[selectedAgent].label })}
-                    </>
-                  ) : snapshot.comparisonAvailable ? (
-                    <>
-                      {comparisonIsFlat ? (
-                        flatComparisonLabel
+            <main className="dashboard dashboard--bento">
+              <OverviewTopbar
+                snapshot={snapshot}
+                selectedAgent={selectedAgent}
+                onSelectAgent={setSelectedAgent}
+                widgetAgents={widgetAgents}
+                period={period}
+                onPeriodChange={setPeriod}
+              />
+
+              <article className="bento-hero-card">
+                <div className="bento-hero-top">
+                  <header className="hero-copy">
+                    <div className="bento-kicker-row">
+                      <span className="section-kicker">
+                        {t(PERIODS.find((item) => item.id === snapshot.period)?.label)}
+                      </span>
+                      {selectedAgent !== "all" && AGENT_META[selectedAgent] && (
+                        <span
+                          className="bento-active-agent-tag"
+                          style={{ "--pill-accent": AGENT_META[selectedAgent].accent }}
+                        >
+                          {AGENT_META[selectedAgent].label}
+                        </span>
+                      )}
+                    </div>
+                    <div className="metric-line" aria-live="polite" aria-atomic="true">
+                      <h1>{visibleUsageUnavailable ? "--" : compactTokens(visibleTokens)}</h1>
+                      <span>tokens</span>
+                    </div>
+                    <p className="comparison">
+                      {switchingPeriod ? (
+                        <>
+                          <ClockCounterClockwise size={17} weight="light" aria-hidden="true" />
+                          {t("正在统计{period}数据，暂显示{shown}", {
+                            period: t(PERIODS.find((item) => item.id === period)?.label),
+                            shown: t(PERIODS.find((item) => item.id === snapshot.period)?.label),
+                          })}
+                        </>
+                      ) : snapshot.pending ? (
+                        <>
+                          <ClockCounterClockwise size={17} weight="light" aria-hidden="true" />
+                          {t("正在建立本地索引，窗口仍可操作")}
+                        </>
+                      ) : snapshot.loadError ? (
+                        <>
+                          <ClockCounterClockwise size={17} weight="light" aria-hidden="true" />
+                          {t("本地数据读取失败，未显示演示数字")}
+                        </>
+                      ) : selectedAgent !== "all" ? (
+                        <>
+                          <FunnelSimple size={16} weight="bold" aria-hidden="true" />
+                          {t("仅显示 {agent} 用量", { agent: AGENT_META[selectedAgent].label })}
+                        </>
+                      ) : snapshot.comparisonAvailable ? (
+                        <>
+                          {comparisonIsFlat ? (
+                            flatComparisonLabel
+                          ) : (
+                            <>
+                              <ComparisonArrow size={16} weight="bold" aria-hidden="true" />
+                              {comparisonParts[0]}
+                              <strong>{Math.abs(snapshot.comparisonPercent).toFixed(0)}%</strong>
+                              {comparisonParts[1]}
+                            </>
+                          )}
+                        </>
                       ) : (
                         <>
-                          <ComparisonArrow size={22} weight="bold" aria-hidden="true" />
-                          {comparisonParts[0]}
-                          <strong>{Math.abs(snapshot.comparisonPercent).toFixed(0)}%</strong>
-                          {comparisonParts[1]}
+                          <ClockCounterClockwise size={17} weight="light" aria-hidden="true" />
+                          {period === "today" ? t("近 7 日同时段基线尚未建立") : t("前一周期基线尚未建立")}
                         </>
                       )}
-                    </>
-                  ) : (
-                    <>
-                      <ClockCounterClockwise size={22} weight="light" aria-hidden="true" />
-                      {period === "today" ? t("近 7 日同时段基线尚未建立") : t("前一周期基线尚未建立")}
-                    </>
-                  )}
-                </p>
-              </header>
+                    </p>
+                  </header>
 
-              {visibleUsageUnavailable ? (
-                <ChartState pending={snapshot.pending} />
-              ) : (
-                <>
+                  {!visibleUsageUnavailable && (
+                    <TokenCompositionInline snapshot={snapshot} selectedAgent={selectedAgent} />
+                  )}
+                </div>
+
+                {visibleUsageUnavailable ? (
+                  <ChartState pending={snapshot.pending} />
+                ) : (
                   <UsageChart snapshot={snapshot} selectedAgent={selectedAgent} dark={darkTheme} />
-                  <BreakdownSection
-                    snapshot={snapshot}
-                    selectedAgent={selectedAgent}
-                    onOpenModelSpeed={handleOpenModelSpeed}
-                  />
-                </>
+                )}
+              </article>
+
+              {!visibleUsageUnavailable && (
+                <BreakdownSection
+                  snapshot={snapshot}
+                  report={report}
+                  selectedAgent={selectedAgent}
+                  onOpenModelSpeed={handleOpenModelSpeed}
+                  onOpenReports={() => setActiveNav("reports")}
+                />
               )}
             </main>
 
-            <div className="inspector-zone">
+            <div className="inspector-zone inspector-zone--bento">
               <Inspector
                 snapshot={snapshot}
                 selectedAgent={selectedAgent}

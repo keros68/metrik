@@ -11,8 +11,13 @@ function dateKey(date) {
 }
 
 // 26 周活动热力图的格子矩阵：列 = 周（周一起始），行 = 星期。
-function buildHeatmapWeeks(days) {
-  const tokensByDate = new Map(days.map((day) => [day.date, day.tokens]));
+function dayAgentTokens(day, agentId) {
+  if (!agentId || agentId === "all") return Number(day.tokens || 0);
+  return Number(day.byAgent?.[agentId] || 0);
+}
+
+function buildHeatmapWeeks(days, agentId = "all") {
+  const tokensByDate = new Map(days.map((day) => [day.date, dayAgentTokens(day, agentId)]));
   const today = new Date();
   const end = new Date(today.getFullYear(), today.getMonth(), today.getDate());
   const start = new Date(end);
@@ -46,6 +51,85 @@ function heatLevel(tokens, thresholds) {
   if (tokens <= thresholds[1]) return 2;
   if (tokens <= thresholds[2]) return 3;
   return 4;
+}
+
+export function computeHeatmapStats(days = [], agentId = "all") {
+  const dailyTokens = days.map((day) => dayAgentTokens(day, agentId));
+  const weeks = buildHeatmapWeeks(days, agentId);
+  const nonZero = dailyTokens.filter(Boolean).sort((a, b) => a - b);
+  const q = (p) => nonZero[Math.min(nonZero.length - 1, Math.floor(nonZero.length * p))] || 1;
+  const thresholds = [q(0.25), q(0.5), q(0.75)];
+  const totalTokens = dailyTokens.reduce((sum, value) => sum + value, 0);
+  const activeDays = nonZero.length;
+  const monthLabels = weeks.map((week, index) => {
+    const firstCell = week.find(Boolean);
+    if (!firstCell || firstCell.day > 7) return null;
+    const prev = weeks[index - 1]?.find(Boolean);
+    if (prev && prev.month === firstCell.month) return null;
+    return { index, label: t("{month}月", { month: firstCell.month + 1 }) };
+  }).filter(Boolean);
+  return { weeks, thresholds, totalTokens, activeDays, monthLabels };
+}
+
+export function ActivityHeatmapGrid({
+  days = [],
+  agentId = "all",
+  monthsPosition = "top",
+  showFooterSummary = true,
+  className = "",
+  stats = null,
+}) {
+  const { weeks, thresholds, totalTokens, activeDays, monthLabels } = stats || computeHeatmapStats(days, agentId);
+  const agentLabel = agentId !== "all" ? (AGENT_META[agentId]?.label || agentId) : null;
+  const monthsRow = (
+    <div className="heatmap-months" style={{ "--heatmap-weeks": weeks.length }} aria-hidden="true">
+      {monthLabels.map((month) => (
+        <span key={month.index} style={{ gridColumnStart: month.index + 1 }}>{month.label}</span>
+      ))}
+    </div>
+  );
+  return (
+    <div className={`heatmap-block ${className}`.trim()}>
+      {monthsPosition === "top" && monthsRow}
+      <div
+        className="heatmap"
+        style={{ "--heatmap-weeks": weeks.length }}
+        role="img"
+        aria-label={agentId === "all"
+          ? t("近 26 周每日 token 用量热力图，色阶越高用量越大")
+          : t("{agent} 近 26 周每日 token 用量热力图，色阶越高用量越大", { agent: agentLabel })}
+      >
+        {weeks.map((week, weekIndex) => (
+          <div className="heatmap-week" key={weekIndex}>
+            {week.map((cell, dayIndex) => (
+              cell ? (
+                <i
+                  key={cell.key}
+                  className={`heat-${heatLevel(cell.tokens, thresholds)}`}
+                  title={`${cell.key}${agentLabel ? ` · ${agentLabel}` : ""} · ${cell.tokens ? `${compactTokens(cell.tokens)} tokens` : t("暂无用量")}`}
+                />
+              ) : (
+                <i key={`pad-${weekIndex}-${dayIndex}`} className="heat-pad" aria-hidden="true" />
+              )
+            ))}
+          </div>
+        ))}
+      </div>
+      {monthsPosition === "bottom" && monthsRow}
+      <div className="heatmap-footer">
+        {showFooterSummary && agentLabel ? (
+          <span className="heatmap-filter-summary">
+            {agentLabel} · {compactTokens(totalTokens)} tokens · {t("{count} 天活跃", { count: activeDays })}
+          </span>
+        ) : <span />}
+        <div className="heatmap-scale" aria-hidden="true">
+          <span>{t("少")}</span>
+          <i className="heat-0" /><i className="heat-1" /><i className="heat-2" /><i className="heat-3" /><i className="heat-4" />
+          <span>{t("多")}</span>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 // 按周（周一起始）汇总每 Agent 的 token，用于趋势折线与构成。
@@ -264,6 +348,7 @@ function Sparkline({ points, color }) {
 
 export function ReportsSection({ report }) {
   const [view, setView] = useState("heatmap");
+  const [heatmapAgent, setHeatmapAgent] = useState("all");
   const [rangeWeeks, setRangeWeeks] = useState(() => {
     const stored = Number(localStorage.getItem("metrik:reportWeeks"));
     return REPORT_RANGE_WEEKS.includes(stored) ? stored : 8;
@@ -294,17 +379,13 @@ export function ReportsSection({ report }) {
     );
   }
 
-  const weeks = buildHeatmapWeeks(data.days);
-  const nonZero = data.days.map((day) => day.tokens).filter(Boolean).sort((a, b) => a - b);
-  const q = (p) => nonZero[Math.min(nonZero.length - 1, Math.floor(nonZero.length * p))] || 1;
-  const thresholds = [q(0.25), q(0.5), q(0.75)];
-  const monthLabels = weeks.map((week, index) => {
-    const firstCell = week.find(Boolean);
-    if (!firstCell || firstCell.day > 7) return null;
-    const prev = weeks[index - 1]?.find(Boolean);
-    if (prev && prev.month === firstCell.month) return null;
-    return { index, label: t("{month}月", { month: firstCell.month + 1 }) };
-  }).filter(Boolean);
+  const rankedReportAgents = [...data.agents]
+    .filter((agent) => agent.tokens > 0)
+    .sort((left, right) => right.tokens - left.tokens);
+  const effectiveHeatmapAgent =
+    heatmapAgent !== "all" && rankedReportAgents.some((agent) => agent.id === heatmapAgent)
+      ? heatmapAgent
+      : "all";
   const activeDayCount = data.days.filter((day) => day.tokens > 0).length;
   const coverageStart = Number.isFinite(data.firstEventMs)
     ? formatDate(data.firstEventMs)
@@ -355,6 +436,23 @@ export function ReportsSection({ report }) {
               </button>
             ))}
           </div>
+          {view === "heatmap" && rankedReportAgents.length > 0 && (
+            <label className="usage-filter">
+              <span>{t("来源 Agent")}</span>
+              <select
+                value={effectiveHeatmapAgent}
+                onChange={(event) => setHeatmapAgent(event.target.value)}
+                aria-label={t("按 Agent 筛选热力图")}
+              >
+                <option value="all">{t("全部 Agent")}</option>
+                {rankedReportAgents.map((agent) => (
+                  <option key={agent.id} value={agent.id}>
+                    {AGENT_META[agent.id]?.label || agent.id}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {view !== "heatmap" && view !== "projects" && (
             <div className="report-view-toggle" role="group" aria-label={t("统计时间段")}>
               {REPORT_RANGE_WEEKS.map((num) => (
@@ -411,35 +509,7 @@ export function ReportsSection({ report }) {
         ) : view === "share" ? (
           <ReportShareDonut agents={rangeAgents} totalTokens={rangeTotal} weeksCount={trendWeeks.length} />
         ) : (
-          <>
-        <div className="heatmap-months" style={{ "--heatmap-weeks": weeks.length }} aria-hidden="true">
-          {monthLabels.map((month) => (
-            <span key={month.index} style={{ gridColumnStart: month.index + 1 }}>{month.label}</span>
-          ))}
-        </div>
-        <div className="heatmap" style={{ "--heatmap-weeks": weeks.length }} role="img" aria-label={t("近 26 周每日 token 用量热力图，颜色越深用量越大")}>
-          {weeks.map((week, weekIndex) => (
-            <div className="heatmap-week" key={weekIndex}>
-              {week.map((cell, dayIndex) => (
-                cell ? (
-                  <i
-                    key={cell.key}
-                    className={`heat-${heatLevel(cell.tokens, thresholds)}`}
-                    title={`${cell.key} · ${cell.tokens ? `${compactTokens(cell.tokens)} tokens` : t("暂无用量")}`}
-                  />
-                ) : (
-                  <i key={`pad-${weekIndex}-${dayIndex}`} className="heat-pad" aria-hidden="true" />
-                )
-              ))}
-            </div>
-          ))}
-        </div>
-        <div className="heatmap-scale" aria-hidden="true">
-          <span>{t("少")}</span>
-          <i className="heat-0" /><i className="heat-1" /><i className="heat-2" /><i className="heat-3" /><i className="heat-4" />
-          <span>{t("多")}</span>
-        </div>
-          </>
+          <ActivityHeatmapGrid days={data.days} agentId={effectiveHeatmapAgent} monthsPosition="top" />
         )}
         </div>
       </section>
@@ -448,12 +518,9 @@ export function ReportsSection({ report }) {
         <h2>{t("Agent 排行")}</h2>
         <ul className="model-list model-list--agent-rank">
           {/* 后端按注册表顺序返回，之前直接渲染——一个叫"排行"的列表其实没排过序。 */}
-          {data.agents
-            .filter((agent) => agent.tokens > 0)
-            .sort((left, right) => right.tokens - left.tokens)
-            .map((agent) => {
+          {rankedReportAgents.map((agent) => {
               const meta = AGENT_META[agent.id];
-              const max = Math.max(...data.agents.map((entry) => entry.tokens), 1);
+              const max = Math.max(...rankedReportAgents.map((entry) => entry.tokens), 1);
               return (
                 <li key={agent.id}>
                   <i className="model-dot" style={{ backgroundColor: meta?.accent || "#74767a" }} aria-hidden="true" />

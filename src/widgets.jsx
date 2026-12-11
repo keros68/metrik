@@ -58,6 +58,8 @@ import {
   formatBalance,
   quotaEmptyCopy,
   quotaProvenance,
+  quotaRemainingPercent,
+  quotaRoundedPair,
   quotaSeverity,
   quotaUsedPercent,
   shortWindowLabel,
@@ -1333,25 +1335,28 @@ export function CompactWidget({
             aria-label={t("{agent} 配额，点击切换 Agent", { agent: AGENT_META[quotaAgent].label })}
             title={t("点击切换配额 Agent")}
           >
-            <span>{t("{agent} 已用", { agent: AGENT_META[quotaAgent].label })}</span>
+            <span>{t("{agent} 剩余", { agent: AGENT_META[quotaAgent].label })}</span>
             {quotaWindows.map((window) => {
-              // 余额窗口：金额没有"已用占比"，轨道画满作为中性表达。
+              // 余额窗口：金额没有百分比区间，轨道画满作为中性表达。
               const balance = isBalanceWindow(window);
               const severity = quotaSeverity(window.view, window.key);
               const current = window.view.available && !window.view.resetExpired;
+              const remaining = quotaRemainingPercent(window.view);
+              const pair = quotaRoundedPair(window.view);
               return (
                 <div
                   className={`widget-quota-window ${severity ? `widget-quota-window--${severity}` : ""}`}
                   key={window.key}
+                  title={current && !balance ? t("已用 {percent}%", { percent: pair.used }) : undefined}
                 >
                   <small>{shortWindowLabel(window.key)}</small>
                   <div className="widget-quota-track" aria-hidden="true">
-                    <i style={{ transform: `scaleX(${current ? (balance ? 1 : quotaUsedPercent(window.view) / 100) : 0})` }} />
+                    <i style={{ transform: `scaleX(${current ? (balance ? 1 : remaining / 100) : 0})` }} />
                   </div>
                   <em>{current
                     ? balance
                       ? formatBalance(window.key, window.view.remainingPercent)
-                      : `${Math.round(quotaUsedPercent(window.view))}%`
+                      : `${pair.remaining}%`
                     : "--"}</em>
                 </div>
               );
@@ -1364,7 +1369,9 @@ export function CompactWidget({
                   : quotaView.available
                     ? quotaIsBalance
                       ? t("账户余额 · 不重置")
-                      : t("{time}后重置", { time: formatReset(quotaView.resetsInMinutes) })
+                      : Number.isFinite(quotaView.resetsInMinutes)
+                        ? t("{time}后重置", { time: formatReset(quotaView.resetsInMinutes) })
+                        : t("已用 {percent}%", { percent: quotaRoundedPair(quotaView).used })
                     : quotaEmptyCopy(quotaEntry, quotaAgent, true)}
             </small>
           </button>

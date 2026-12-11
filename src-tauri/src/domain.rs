@@ -521,6 +521,17 @@ pub struct CostSummary {
     pub unpriced_tokens: i64,
     pub pricing_as_of: String,
     pub by_agent: Vec<AgentCost>,
+    pub series: Vec<CostSeriesPoint>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostSeriesPoint {
+    pub label: String,
+    pub usd: f64,
+    pub unpriced_tokens: i64,
+    pub by_agent: BTreeMap<String, f64>,
+    pub unpriced_by_agent: BTreeMap<String, i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]

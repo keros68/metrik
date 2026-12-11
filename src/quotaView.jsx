@@ -184,8 +184,20 @@ export function conciseQualityLabel(source) {
   return source.qualityLabel;
 }
 
+export function quotaRemainingPercent(view) {
+  return Math.min(100, Math.max(0, Number(view?.remainingPercent) || 0));
+}
+
 export function quotaUsedPercent(view) {
   return Math.min(100, Math.max(0, 100 - view.remainingPercent));
+}
+
+export function quotaRoundedPair(view) {
+  const remaining = Math.round(quotaRemainingPercent(view));
+  return {
+    remaining,
+    used: Math.max(0, 100 - remaining),
+  };
 }
 
 // 余额型窗口（balance_<币种>）的 remainingPercent 装的是金额，不是百分比：
@@ -232,9 +244,9 @@ export function StripDetailCard({ agentId, cell, cardRef }) {
         <div className="strip-detail-metrics">
           {cell.windows.map((window) => {
             const view = window.view;
-            // 余额窗口：金额没有"已用占比"可画，轨道画满（中性表达），数值用货币格式。
+            // 余额窗口：金额没有百分比区间，轨道画满（中性表达），数值用货币格式。
             const balance = isBalanceWindow(window);
-            const used = Math.round(quotaUsedPercent(view));
+            const { remaining, used } = quotaRoundedPair(view);
             const severity = quotaSeverity(view, window.key);
             const reset = Number.isFinite(view.resetsInMinutes)
               ? t("{time}后重置", { time: formatReset(view.resetsInMinutes) })
@@ -245,12 +257,12 @@ export function StripDetailCard({ agentId, cell, cardRef }) {
                 <div className="strip-detail-track" aria-hidden="true">
                   <i
                     className={severity ? `strip-detail-fill--${severity}` : ""}
-                    style={{ width: balance ? "100%" : `${used}%`, backgroundColor: severity ? undefined : meta.accent }}
+                    style={{ width: balance ? "100%" : `${remaining}%`, backgroundColor: severity ? undefined : meta.accent }}
                   />
                 </div>
                 <p>
-                  <strong>{balance ? t("余额 {amount}", { amount: formatBalance(window.key, view.remainingPercent) }) : t("已用 {percent}%", { percent: used })}</strong>
-                  <small>{balance ? t("账户余额 · 不重置") : reset}</small>
+                  <strong>{balance ? t("余额 {amount}", { amount: formatBalance(window.key, view.remainingPercent) }) : t("剩余 {percent}%", { percent: remaining })}</strong>
+                  <small>{balance ? t("账户余额 · 不重置") : t("已用 {percent}% · {reset}", { percent: used, reset })}</small>
                 </p>
               </section>
             );
@@ -279,51 +291,65 @@ function quotaPace(view, key) {
 }
 
 export function QuotaBarRow({ label, view, windowKey, accent, showMeta = false }) {
-  // 余额窗口：金额没有"已用占比"，轨道画满作为中性表达，数值用货币格式。
+  // 余额窗口：金额没有百分比区间，轨道画满作为中性表达，数值用货币格式。
   const balance = isBalanceWindow({ key: windowKey });
   const severity = quotaSeverity(view, windowKey);
   const pace = balance ? null : quotaPace(view, windowKey);
   const provenance = view.available ? quotaProvenance(view) : "";
   const rowTitle = provenance ? t("{label} · {provenance}", { label, provenance }) : undefined;
+  const current = Boolean(view.available && !view.resetExpired);
+  const remaining = quotaRemainingPercent(view);
+  const { remaining: remainingRounded, used: usedRounded } = quotaRoundedPair(view);
+  const resetText = view.resetExpired
+    ? t("已重置，等待刷新")
+    : view.available
+      ? balance
+        ? t("账户余额 · 不重置")
+        : Number.isFinite(view.resetsInMinutes)
+          ? t("{time}后重置", { time: formatReset(view.resetsInMinutes) })
+          : t("重置时间不可用")
+      : t("暂不可用");
   return (
-    <>
-      <div
-        className={`quota-bar-row ${severity ? `quota-bar-row--${severity}` : ""}`}
-        style={accent ? { "--quota-accent": accent } : undefined}
-        title={rowTitle}
-      >
-        <small>{label}</small>
-        <div className="quota-bar-track" aria-hidden="true">
-          {/* 窗口已过期的快照不再显示旧百分比，避免把陈旧值当现状。 */}
-          <i style={{ transform: `scaleX(${view.available && !view.resetExpired ? (balance ? 1 : quotaUsedPercent(view) / 100) : 0})` }} />
-        </div>
-        <em>{view.available && !view.resetExpired
-          ? balance
-            ? t("余额 {amount}", { amount: formatBalance(windowKey, view.remainingPercent) })
-            : t("已用 {percent}%", { percent: Math.round(quotaUsedPercent(view)) })
-          : "--"}</em>
-        <span>
-          {view.resetExpired
-            ? t("已重置，等待刷新")
-            : view.available
-              ? balance
-                ? t("账户余额 · 不重置")
-                : t("{time}后重置", { time: formatReset(view.resetsInMinutes) })
-              : t("暂不可用")}
+    <div
+      className={`quota-bar-row ${severity ? `quota-bar-row--${severity}` : ""}`}
+      style={accent ? { "--quota-accent": accent } : undefined}
+      title={rowTitle}
+    >
+      <div className="quota-window-head">
+        <small className="quota-window-label">{label}</small>
+        <span className="quota-window-reading">
+          <em>{current
+            ? balance
+              ? t("余额 {amount}", { amount: formatBalance(windowKey, view.remainingPercent) })
+              : `${remainingRounded}%`
+            : "--"}</em>
+          {current && !balance && <small className="quota-window-unit">{t("剩余")}</small>}
+          {current && !balance && (
+            <small className="quota-window-used">{t("已用 {percent}%", { percent: usedRounded })}</small>
+          )}
         </span>
       </div>
-      {showMeta && provenance && (
+      <div className="quota-bar-track" aria-hidden="true">
+        {/* 窗口已过期的快照不再显示旧百分比，避免把陈旧值当现状。 */}
+        <i style={{ transform: `scaleX(${current ? (balance ? 1 : remaining / 100) : 0})` }} />
+      </div>
+      <div className="quota-window-foot">
+        {pace ? (
+          <small className={`quota-pace ${pace.tone === "behind" ? "quota-pace--behind" : ""}`}>
+            {pace.tone === "ahead"
+              ? t("节奏从容 {delta}% · 按当前用量可维持至重置", { delta: Math.abs(pace.delta).toFixed(0) })
+              : pace.tone === "close"
+                ? t("节奏略偏快 {delta}% · 接近临界节奏", { delta: pace.delta.toFixed(0) })
+                : t("节奏偏快 {delta}% · 按当前用量重置前可能耗尽", { delta: pace.delta.toFixed(0) })}
+          </small>
+        ) : showMeta && provenance ? (
+          <small className="quota-window-meta">{provenance}</small>
+        ) : <span />}
+        <span className="quota-window-reset">{resetText}</span>
+      </div>
+      {pace && showMeta && provenance && (
         <small className="quota-window-meta">{provenance}</small>
       )}
-      {pace && (
-        <small className={`quota-pace ${pace.tone === "behind" ? "quota-pace--behind" : ""}`}>
-          {pace.tone === "ahead"
-            ? t("节奏从容 {delta}% · 按当前用量可维持至重置", { delta: Math.abs(pace.delta).toFixed(0) })
-            : pace.tone === "close"
-              ? t("节奏略偏快 {delta}% · 接近临界节奏", { delta: pace.delta.toFixed(0) })
-              : t("节奏偏快 {delta}% · 按当前用量重置前可能耗尽", { delta: pace.delta.toFixed(0) })}
-        </small>
-      )}
-    </>
+    </div>
   );
 }

@@ -346,6 +346,7 @@ mod tests {
                 unpriced_tokens: 0,
                 pricing_as_of: String::new(),
                 by_agent: Vec::new(),
+                series: Vec::new(),
             },
             indexing: IndexingView { pending: 0 },
             antigravity_refresh: None,
