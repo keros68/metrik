@@ -2313,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "metrik"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
