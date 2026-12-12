@@ -86,7 +86,6 @@ const activeOnly = (model) => {
 // 模型存在不等于价格已公开。LiteLLM 偶尔会先填入一个推测值；官方价目可核验前
 // 保持 unpriced，不能把第三方数值当成第一方价格。
 const UNVERIFIED_PRICING = new Set([
-  "glm-5.4", // https://z.ai/blog/glm-5.4: Coding Plan 已上线，按量 API 待开放。
   "gpt-5.3-codex-spark", // API 仅面向部分合作方，官方未公布按量费率。
 ]);
 

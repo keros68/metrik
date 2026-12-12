@@ -8,7 +8,7 @@
      用户想放大走设置里的整体缩放滑杆。 */
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
-  --canvas: #f2f4f8;
+  --canvas: #f7f6f2;
   --surface: #ffffff;
   --ink: #111318;
   --muted: #666c78;
@@ -2339,10 +2339,10 @@ html:has(.strip-detail-popup) #root::after {
   position: relative;
   display: grid;
   width: 100vw;
-  grid-template-columns: 112px minmax(0, 1fr) 416px;
+  grid-template-columns: 112px minmax(0, 1fr) clamp(348px, 29vw, 416px);
   min-height: 100dvh;
   background:
-    radial-gradient(circle at 82% 10%, rgba(36, 107, 219, 0.045), transparent 32%),
+    radial-gradient(circle at 84% 14%, rgba(255, 255, 255, 0.95), transparent 28%),
     var(--canvas);
   isolation: isolate;
 }
@@ -2353,12 +2353,12 @@ html:has(.strip-detail-popup) #root::after {
   display: flex;
   flex-direction: column;
   min-height: 100dvh;
-  background: rgba(255, 255, 255, 0.88);
-  box-shadow: 1px 0 0 rgba(15, 23, 42, 0.08);
+  background: rgba(250, 249, 246, 0.82);
+  box-shadow: 1px 0 0 rgba(26, 28, 31, 0.08);
 }
 
 .wordmark {
-  margin: 30px 0 0 24px;
+  margin: 18px 0 0 24px;
   color: #111318;
   font-size: 21px;
   font-weight: 640;
@@ -2673,52 +2673,64 @@ html:has(.strip-detail-popup) #root::after {
   animation: none;
 }
 
-.dashboard {
-  min-width: 0;
-  height: 100dvh;
-  overflow-y: auto;
-  padding: 84px 38px 28px 48px;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(31, 33, 36, 0.22) transparent;
+/* 筛选区随 Agent 数量增高，两列从同一行开始，各自在剩余高度内滚动。 */
+.app-shell:has(> .bento-topbar) {
+  grid-template-rows: auto minmax(0, 1fr);
+  --dashboard-inset: 24px;
 }
 
-.dashboard--bento {
-  padding: 20px 20px 28px 24px;
+.app-shell:has(> .bento-topbar) .sidebar { grid-row: 1 / -1; }
+
+.dashboard {
+  min-width: 0;
+  overflow-y: auto;
+  padding: 8px 14px 24px var(--dashboard-inset);
+}
+
+.dashboard,
+.inspector {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(46, 38, 24, 0.13) transparent;
 }
 
 .bento-topbar {
+  grid-column: 2 / -1;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 10px 14px;
-  margin-bottom: 14px;
+  gap: 12px;
+  /* 右侧预留窗口按钮和刷新按钮的 218px，以及 16px 间距。 */
+  padding: 14px 234px 12px var(--dashboard-inset);
 }
+
+/* macOS 使用原生窗口按钮，右上角只需给刷新按钮留位。 */
+.expanded-refresh--mac ~ .bento-topbar { padding-right: 60px; }
 
 .bento-agent-pills {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 2px;
   min-width: 0;
+  padding-top: 1px;
 }
 
 .bento-agent-pill {
+  /* 按钮覆盖拖动热区，按钮之间的留白仍可拖动窗口。 */
+  position: relative;
+  z-index: 8;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   height: 32px;
-  padding: 0 12px;
-  color: #4b515d;
+  padding: 0 8px;
+  color: #5c5b58;
   font-size: 12.5px;
-  font-weight: 530;
+  font-weight: 520;
   white-space: nowrap;
-  background: rgba(255, 255, 255, 0.84);
+  background: transparent;
   border: 0;
-  border-radius: 999px;
-  box-shadow:
-    0 0 0 1px rgba(15, 23, 42, 0.085),
-    0 2px 6px rgba(15, 23, 42, 0.03);
+  border-radius: 9px;
   cursor: pointer;
   transition:
     color 180ms var(--motion),
@@ -2728,11 +2740,8 @@ html:has(.strip-detail-popup) #root::after {
 }
 
 .bento-agent-pill:hover {
-  color: #111318;
-  background: #ffffff;
-  box-shadow:
-    0 0 0 1px rgba(15, 23, 42, 0.14),
-    0 4px 10px rgba(15, 23, 42, 0.05);
+  color: #202124;
+  background: rgba(57, 49, 33, 0.055);
 }
 
 .bento-agent-pill:active {
@@ -2740,17 +2749,15 @@ html:has(.strip-detail-popup) #root::after {
 }
 
 .bento-agent-pill.is-selected {
-  color: #111318;
-  font-weight: 600;
-  background: #ffffff;
-  box-shadow:
-    0 0 0 1.5px color-mix(in srgb, var(--pill-accent, var(--blue)) 65%, rgba(15, 23, 42, 0.25)),
-    0 4px 14px rgba(15, 23, 42, 0.07);
+  color: #202124;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgba(46, 38, 24, 0.08), 0 2px 5px rgba(46, 38, 24, 0.08);
 }
 
 .bento-agent-pill .agent-icon {
-  width: 17px;
-  height: 17px;
+  width: 16px;
+  height: 16px;
+  margin: 0;
   flex: none;
   border-radius: 5px;
 }
@@ -2763,24 +2770,25 @@ html:has(.strip-detail-popup) #root::after {
 }
 
 .bento-topbar .period-control {
-  position: static;
+  position: relative;
+  z-index: 8;
   top: auto;
   left: auto;
   transform: none;
+  flex: none;
   width: auto;
-  min-width: 198px;
+  min-width: 156px;
+  margin: 0;
   padding: 3px;
-  background: rgba(255, 255, 255, 0.84);
+  background: rgba(57, 49, 33, 0.055);
   backdrop-filter: none;
   border-radius: 11px;
-  box-shadow:
-    0 0 0 1px rgba(15, 23, 42, 0.085),
-    0 2px 6px rgba(15, 23, 42, 0.03);
+  box-shadow: inset 0 0 0 1px rgba(46, 38, 24, 0.055);
 }
 
 .bento-topbar .period-control button {
   min-height: 28px;
-  padding: 0 12px;
+  padding: 0 9px;
   font-size: 12px;
   font-weight: 540;
   border-radius: 8px;
@@ -2882,7 +2890,7 @@ html:has(.strip-detail-popup) #root::after {
   flex: 1 1 250px;
   max-width: 356px;
   padding: 10px 13px;
-  background: rgba(15, 23, 42, 0.028);
+  background: #f8f7f4;
   border-radius: 13px;
 }
 
@@ -3048,6 +3056,7 @@ html:has(.strip-detail-popup) #root::after {
 
 .breakdown-stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   margin-top: 14px;
   animation: settle-in 700ms 140ms var(--motion) both;
@@ -3643,14 +3652,20 @@ html:has(.strip-detail-popup) #root::after {
 
 .bento-title-group {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.bento-heatmap-card .breakdown-card-head {
+  flex-wrap: wrap;
+  row-gap: 6px;
 }
 
 .bento-scope-tag {
   display: inline-flex;
   align-items: center;
-  height: 21px;
+  min-height: 21px;
   padding: 0 8px;
   color: #666c78;
   font-size: 11px;
@@ -3661,6 +3676,7 @@ html:has(.strip-detail-popup) #root::after {
 
 .bento-heatmap-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
@@ -3709,70 +3725,49 @@ html:has(.strip-detail-popup) #root::after {
 
 .inspector-zone {
   min-width: 0;
-  height: 100dvh;
-  overflow-y: auto;
-  padding: 58px 22px 28px 0;
+  min-height: 0;
+  padding: 8px var(--dashboard-inset) 20px 6px;
   animation: settle-in 720ms 150ms var(--motion) both;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(31, 33, 36, 0.22) transparent;
 }
 
 .inspector {
-  display: flex;
-  flex-direction: column;
-  min-height: calc(100dvh - 86px);
-  padding: 22px 20px 20px;
-  background: rgba(255, 255, 255, 0.78);
-  border-radius: 22px;
-  box-shadow:
-    0 0 0 1px rgba(15, 23, 42, 0.075),
-    0 16px 40px rgba(15, 23, 42, 0.05),
-    inset 0 1px 0 rgba(255, 255, 255, 0.96);
-}
-
-.quota-groups {
-  display: grid;
-  gap: 14px;
-}
-
-/* 与主区卡片（Token 构成/成本估算等）同一套卡片配方，全局统一。 */
-.quota-group {
-  position: relative;
-  padding: 14px 16px 13px;
-  background: rgba(251, 251, 250, 0.85);
+  height: 100%;
+  overflow-y: auto;
+  background: #fff;
   border-radius: 18px;
   box-shadow:
-    0 0 0 1px rgba(31, 33, 36, 0.07),
-    0 8px 22px rgba(31, 33, 36, 0.04),
-    inset 0 1px rgba(255, 255, 255, 0.92);
-  transition:
-    opacity 220ms var(--motion),
-    background-color 220ms var(--motion),
-    box-shadow 220ms var(--motion);
+    0 0 0 1px rgba(46, 38, 24, 0.08),
+    0 10px 26px rgba(46, 38, 24, 0.045);
 }
 
-.quota-groups--filtered .quota-group:not(.quota-group--selected) {
-  opacity: 0.56;
-}
-
-.quota-groups--filtered .quota-group:not(.quota-group--selected):hover {
-  opacity: 0.92;
+.quota-group {
+  position: relative;
+  padding: 17px 18px;
+  border-bottom: 1px solid rgba(46, 38, 24, 0.09);
+  overflow-wrap: anywhere;
+  transition: background-color 220ms var(--motion);
 }
 
 .quota-group--selected {
-  background: rgba(255, 255, 255, 0.97);
-  box-shadow:
-    0 0 0 1.5px color-mix(in srgb, var(--quota-accent, var(--blue)) 52%, transparent),
-    0 12px 28px rgba(31, 33, 36, 0.075),
-    inset 0 1px rgba(255, 255, 255, 0.98);
+  background: color-mix(in srgb, var(--quota-accent, var(--blue)) 5%, transparent);
+}
+
+.quota-group--selected::before {
+  content: "";
+  position: absolute;
+  inset: 17px auto auto 0;
+  width: 3px;
+  height: 20px;
+  border-radius: 0 3px 3px 0;
+  background: var(--quota-accent, var(--blue));
 }
 
 .quota-group > header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 4px;
+  gap: 3px 10px;
 }
 
 .quota-group > header strong {
@@ -3782,12 +3777,14 @@ html:has(.strip-detail-popup) #root::after {
 }
 
 .quota-group > header small {
-  overflow: hidden;
   color: #74767a;
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.quota-group .quota-window-foot {
+  flex-wrap: wrap;
+  row-gap: 3px;
 }
 
 .quota-bar-row {
@@ -3912,16 +3909,16 @@ html:has(.strip-detail-popup) #root::after {
   font-variant-numeric: tabular-nums;
 }
 
-.agent-list { margin-top: 20px; }
+.agent-list { padding: 0 18px; }
 
 .agent-row {
   position: relative;
   display: grid;
-  grid-template-columns: 5px 57px minmax(0, 1fr) auto 18px;
+  grid-template-columns: 4px 44px minmax(0, 1fr) auto 24px;
   align-items: center;
   width: 100%;
-  min-height: 112px;
-  padding: 15px 0;
+  min-height: 68px;
+  padding: 12px 0;
   color: #25262a;
   text-align: left;
   background: transparent;
@@ -3937,8 +3934,8 @@ html:has(.strip-detail-popup) #root::after {
 .agent-row--selected { background: rgba(38, 40, 44, 0.026); }
 
 .agent-accent {
-  width: 4px;
-  height: 52px;
+  width: 3px;
+  height: 36px;
   border-radius: 0 4px 4px 0;
   opacity: 0.78;
   transform: scaleY(0.34);
@@ -3949,6 +3946,12 @@ html:has(.strip-detail-popup) #root::after {
 
 .agent-row:hover .agent-accent,
 .agent-row--selected .agent-accent { opacity: 1; transform: scaleY(1); }
+
+.agent-row .agent-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+}
 
 .agent-icon {
   display: grid;
@@ -3982,14 +3985,14 @@ html:has(.strip-detail-popup) #root::after {
 
 .agent-copy {
   display: grid;
-  gap: 7px;
+  gap: 3px;
   min-width: 0;
-  padding-left: 13px;
+  padding-left: 10px;
 }
 
 .agent-copy strong {
   overflow: hidden;
-  font-size: 17px;
+  font-size: 14px;
   font-weight: 520;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4011,8 +4014,8 @@ html:has(.strip-detail-popup) #root::after {
 .traceability {
   display: grid;
   gap: 7px;
-  margin-top: auto;
-  padding: 23px 1px 0;
+  width: 100%;
+  padding: 20px 18px;
   color: #66686c;
   text-align: left;
   background: transparent;
@@ -5575,15 +5578,15 @@ html:has(.strip-detail-popup) #root::after {
   to { opacity: 1; transform: scale(1); }
 }
 
-@media (max-width: 1120px) {
+@media (max-width: 1200px) {
   .app-shell { grid-template-columns: 88px minmax(0, 1fr) 348px; }
+  .app-shell:has(> .bento-topbar) { --dashboard-inset: 18px; }
   .period-control { left: calc(88px + (100% - 88px - 348px) / 2); }
   .period-control--full { left: calc(88px + (100% - 88px) / 2); }
   .wordmark { margin-left: 17px; font-size: 19px; }
-  .dashboard--bento { padding-left: 18px; }
+  .bento-agent-pill { padding-inline: 6px; }
   .metric-line h1 { font-size: clamp(30px, 3.6vw, 38px); }
   .bento-cost-body { gap: 14px; }
-  .inspector { padding-inline: 16px; }
 
   /* 窄侧栏：缩字号，保证整词放得下；完整说明浮在侧栏旁边。 */
   .source-status {
@@ -5596,20 +5599,9 @@ html:has(.strip-detail-popup) #root::after {
 }
 
 @media (max-height: 820px) and (min-width: 881px) {
-  .dashboard { padding-top: 76px; padding-bottom: 22px; }
-  .dashboard--bento { padding-top: 16px; padding-bottom: 20px; }
   .metric-line h1 { font-size: clamp(30px, 3vw, 38px); }
   .chart-frame { height: clamp(204px, 23vh, 236px); margin-top: 8px; }
   .chart-legend { margin-top: 10px; }
-
-  .inspector-zone { padding-top: 56px; padding-bottom: 22px; }
-  .inspector {
-    min-height: calc(100dvh - 78px);
-    padding: 18px 18px 18px;
-  }
-  .agent-list { margin-top: 14px; }
-  .agent-row { min-height: 76px; }
-  .traceability { padding-top: 15px; }
 }
 
 @media (max-width: 880px) {
@@ -5648,15 +5640,35 @@ html:has(.strip-detail-popup) #root::after {
     transform: none;
   }
 
-  .dashboard { padding: 54px 20px 32px; }
-  .section-kicker { font-size: 18px; }
-  .metric-line h1 { font-size: clamp(48px, 14vw, 72px); }
-  .comparison { font-size: 14px; }
-  .chart-section { margin-top: 62px; }
-  .chart-frame { height: 340px; }
+  /* 单列时由主面板统一滚动，配额区紧接用量内容。 */
+  .app-shell:has(> .bento-topbar) { overflow-y: auto; scrollbar-width: thin; }
+  .app-shell:has(> .bento-topbar) .sidebar { padding-right: 234px; }
+  .app-shell:has(> .bento-topbar) :is(.expanded-drag-region, .expanded-refresh, .window-actions--expanded) {
+    position: fixed;
+  }
+  .app-shell:has(> .bento-topbar) .expanded-drag-region { height: 12px; }
+  .app-shell:has(> .bento-topbar) .expanded-refresh--mac ~ .sidebar { padding-right: 60px; }
+  .bento-topbar, .expanded-refresh--mac ~ .bento-topbar {
+    position: relative;
+    z-index: 1;
+    flex-wrap: wrap;
+    padding-inline: 16px;
+  }
+  .dashboard { overflow: visible; padding: 8px 16px 16px; }
   .chart-legend { flex-wrap: wrap; margin-left: 0; }
   .inspector-zone { padding: 0 16px 32px; }
-  .inspector { min-height: 650px; }
+  .inspector { height: auto; overflow: visible; }
+}
+
+@media (max-width: 540px) {
+  .app-shell:has(> .bento-topbar) .sidebar { padding: 56px 12px 6px; }
+  .bento-cost-body { grid-template-columns: 1fr 1fr; }
+  .bento-cost-recent { grid-area: 1 / 2; }
+  .bento-cost-body .cost-bars { grid-column: 1 / -1; }
+}
+
+@media (max-width: 400px) {
+  .bento-comp-chips { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 520px) {
@@ -5940,27 +5952,15 @@ html:has(.strip-detail-popup) #root::after {
 /* --- 概览主区与 Bento 顶栏 --- */
 :root[data-theme="dark"] .bento-agent-pill {
   color: var(--d-ink-3);
-  background: rgba(255, 255, 255, 0.04);
-  box-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.075),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 :root[data-theme="dark"] .bento-agent-pill:hover {
   color: var(--d-strong);
   background: rgba(255, 255, 255, 0.075);
-  box-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.14),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 :root[data-theme="dark"] .bento-agent-pill.is-selected {
   color: var(--d-strong);
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.075) 0%, rgba(255, 255, 255, 0.025) 100%),
-    var(--d-raised);
-  box-shadow:
-    0 0 0 1.5px color-mix(in srgb, var(--pill-accent, var(--blue)) 68%, rgba(255, 255, 255, 0.25)),
-    0 6px 16px rgba(0, 0, 0, 0.36),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  background: var(--d-raised);
+  box-shadow: 0 0 0 1px var(--d-hairline-2), 0 2px 5px rgba(0, 0, 0, 0.25);
 }
 :root[data-theme="dark"] .bento-topbar .period-control {
   background: rgba(255, 255, 255, 0.04);
@@ -6075,31 +6075,14 @@ html:has(.strip-detail-popup) #root::after {
 
 /* --- 右栏检查器与配额 --- */
 :root[data-theme="dark"] .inspector {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.022) 0%, rgba(255, 255, 255, 0) 100%),
-    #11141a;
-  box-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.08),
-    0 24px 60px rgba(0, 0, 0, 0.56),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  background: var(--d-card-bg);
+  box-shadow: var(--d-card-shadow);
 }
 :root[data-theme="dark"] .quota-group {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.036) 0%, rgba(255, 255, 255, 0.006) 100%),
-    var(--d-raised);
-  box-shadow:
-    0 0 0 1px rgba(255, 255, 255, 0.085),
-    0 10px 24px rgba(0, 0, 0, 0.36),
-    inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  border-color: var(--d-hairline);
 }
 :root[data-theme="dark"] .quota-group--selected {
-  background:
-    linear-gradient(180deg, rgba(255, 255, 255, 0.055) 0%, rgba(255, 255, 255, 0.012) 100%),
-    #252a34;
-  box-shadow:
-    0 0 0 1.5px color-mix(in srgb, var(--quota-accent, var(--blue)) 66%, rgba(255, 255, 255, 0.2)),
-    0 14px 30px rgba(0, 0, 0, 0.46),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  background: color-mix(in srgb, var(--quota-accent, var(--blue)) 12%, transparent);
 }
 :root[data-theme="dark"] .quota-group > header strong { color: var(--d-strong); }
 :root[data-theme="dark"] .quota-group > header small { color: var(--d-muted); }
@@ -6473,7 +6456,7 @@ html:has(.strip-detail-popup) #root::after {
 
 /* --- 滚动条 --- */
 :root[data-theme="dark"] .dashboard,
-:root[data-theme="dark"] .inspector-zone,
+:root[data-theme="dark"] .inspector,
 :root[data-theme="dark"] .settings-section,
 :root[data-theme="dark"] .reports-section,
 :root[data-theme="dark"] .usage-section {
