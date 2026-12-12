@@ -67,9 +67,9 @@ export function UsagePlot({ series, visibleAgents, selectedAgent, agentLabels = 
 
     const plot = new uPlot(
       {
-        width: Math.max(320, host.clientWidth),
-        height: Math.max(204, host.clientHeight),
-        padding: [20, 24, 0, 6],
+        width: Math.max(1, host.clientWidth),
+        height: Math.max(1, host.clientHeight),
+        padding: [12, 20, 0, 0],
         legend: { show: false },
         cursor: {
           drag: { x: false, y: false },
@@ -85,8 +85,8 @@ export function UsagePlot({ series, visibleAgents, selectedAgent, agentLabels = 
           {
             stroke: axisTone.axis,
             font: AXIS_FONT,
-            size: 43,
-            gap: 13,
+            size: 26,
+            gap: 9,
             grid: { show: false },
             ticks: { show: false },
             splits: () => series.map((_, index) => index).filter((index) => index % xStride === 0),
@@ -137,10 +137,12 @@ export function UsagePlot({ series, visibleAgents, selectedAgent, agentLabels = 
                 valueHost.appendChild(row);
               });
 
-              const desiredLeft = u.cursor.left + 20;
-              const maxLeft = Math.max(8, shell.clientWidth - tooltip.offsetWidth - 8);
-              const left = Math.min(Math.max(8, desiredLeft), maxLeft);
-              const top = Math.max(8, u.cursor.top - 62);
+              const x = u.over.offsetLeft + u.cursor.left;
+              const y = u.over.offsetTop + u.cursor.top;
+              const width = tooltip.offsetWidth;
+              const height = tooltip.offsetHeight;
+              const left = x + 14 + width <= shell.clientWidth ? x + 14 : Math.max(0, x - width - 14);
+              const top = Math.max(0, Math.min(y - height / 2, shell.clientHeight - height));
               tooltip.style.transform = `translate3d(${left}px, ${top}px, 0)`;
             },
           ],
@@ -159,7 +161,9 @@ export function UsagePlot({ series, visibleAgents, selectedAgent, agentLabels = 
       const entry = entries[0];
       if (!entry) return;
       const { width, height } = entry.contentRect;
-      plot.setSize({ width: Math.max(320, Math.floor(width)), height: Math.max(204, Math.floor(height)) });
+      if (width > 0 && height > 0) {
+        plot.setSize({ width: Math.floor(width), height: Math.floor(height) });
+      }
     });
     observer.observe(host);
 

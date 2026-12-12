@@ -229,7 +229,17 @@ function UsageChart({ snapshot, selectedAgent, dark = false }) {
   return (
     <section className="chart-section" aria-labelledby="usage-chart-title">
       <h2 id="usage-chart-title" className="sr-only">{t("用量趋势")}</h2>
-      <span className="axis-caption">{snapshot.period === "today" ? t("tokens · 当日累计") : t("tokens · 每日增量")}</span>
+      <div className="trend-header">
+        <span className="axis-caption">{snapshot.period === "today" ? t("tokens · 当日累计") : t("tokens · 每日增量")}</span>
+        <div className="chart-legend" aria-label={t("图例")}>
+          {(legendAgents.length ? legendAgents : visibleAgents.slice(0, 1)).map((agent) => (
+            <span key={agent}>
+              <i className="legend-line" style={{ background: chartColor(agent) }} />
+              {AGENT_META[agent]?.label || agent}
+            </span>
+          ))}
+        </div>
+      </div>
       <div className="chart-frame">
         <Suspense fallback={<div className="chart-loading">{t("正在准备趋势图")}</div>}>
           <UsagePlot
@@ -242,14 +252,6 @@ function UsageChart({ snapshot, selectedAgent, dark = false }) {
           />
         </Suspense>
       </div>
-      <div className="chart-legend" aria-label={t("图例")}>
-        {(legendAgents.length ? legendAgents : visibleAgents.slice(0, 1)).map((agent) => (
-          <span key={agent}>
-            <i className="legend-line" style={{ background: chartColor(agent) }} />
-            {AGENT_META[agent]?.label || agent}
-          </span>
-        ))}
-      </div>
     </section>
   );
 }
@@ -261,7 +263,7 @@ const TOKEN_COMPONENTS = [
   { key: "output", label: "输出", color: "#e36b49" },
 ];
 
-const MODEL_PREVIEW_COUNT = 6;
+const MODEL_PREVIEW_COUNT = 5;
 
 function OverviewTopbar({
   snapshot,
@@ -303,11 +305,13 @@ function OverviewTopbar({
               type="button"
               key={agent.id}
               className={`bento-agent-pill ${isSelected ? "is-selected" : ""}`}
+              aria-label={meta.label}
+              title={meta.label}
               aria-pressed={isSelected}
               onClick={() => onSelectAgent(isSelected ? "all" : agent.id)}
             >
               <AgentMark agentId={agent.id} />
-              <span>{meta.label}</span>
+              <span className="agent-filter-name">{meta.label}</span>
             </button>
           );
         })}
@@ -373,7 +377,6 @@ function BreakdownSection({ snapshot, report, selectedAgent, onOpenModelSpeed, o
     .filter((entry) => entry.tokens > 0)
     .sort((left, right) => right.tokens - left.tokens);
   const models = showAllModels ? volumeModels : volumeModels.slice(0, MODEL_PREVIEW_COUNT);
-  const modelMax = models[0]?.tokens || 1;
 
   const cost = snapshot.cost;
   const costRows = cost?.available
@@ -383,6 +386,7 @@ function BreakdownSection({ snapshot, report, selectedAgent, onOpenModelSpeed, o
     : [];
   const scopedUsd = costRows.reduce((sum, row) => sum + row.usd, 0);
   const scopedUnpriced = costRows.reduce((sum, row) => sum + row.unpricedTokens, 0);
+  const unpricedAgents = costRows.filter((row) => row.usd <= 0);
   const scopedUnpricedOnly = scopedUsd <= 0 && scopedUnpriced > 0;
   const costBuckets = (cost?.series || []).map((point) => ({
     label: point.label,
@@ -531,13 +535,26 @@ function BreakdownSection({ snapshot, report, selectedAgent, onOpenModelSpeed, o
 
           <div className="bento-cost-foot">
             <ul className="bento-cost-agents">
-              {costRows.map((row) => (
+              {costRows.filter((row) => row.usd > 0).map((row) => (
                 <li key={row.agent}>
                   <i style={{ backgroundColor: AGENT_META[row.agent]?.accent || "#74767a" }} aria-hidden="true" />
                   <span>{AGENT_META[row.agent]?.label || row.agent}</span>
-                  <em>{row.usd > 0 ? formatUsd(row.usd) : t("未计价")}</em>
+                  <em>{formatUsd(row.usd)}</em>
                 </li>
               ))}
+              {unpricedAgents.length > 0 && (
+                <li className="cost-unpriced">
+                  <span>{t("未计价")}</span>
+                  {unpricedAgents.map(({ agent }) => (
+                    <span key={agent} title={AGENT_META[agent]?.label || agent}>
+                      {AGENT_META[agent] && <AgentMark agentId={agent} />}
+                      <span className={AGENT_META[agent] && unpricedAgents.length > 1 ? "sr-only" : undefined}>
+                        {AGENT_META[agent]?.label || agent}
+                      </span>
+                    </span>
+                  ))}
+                </li>
+              )}
             </ul>
             <p className="cost-note">
               {t("按公开 API 价格（{date}）折算，非账单。", { date: cost.pricingAsOf })}
@@ -557,31 +574,31 @@ function BreakdownSection({ snapshot, report, selectedAgent, onOpenModelSpeed, o
                 : `${AGENT_META[selectedAgent]?.label || selectedAgent} · ${t("近 26 周")}`}
             </span>
           </div>
-          <div className="bento-heatmap-meta">
-            {heatmapStats && (
-              <span className="bento-heatmap-stat">
-                {compactTokens(heatmapStats.totalTokens)} tokens · {t("{count} 天活跃", { count: heatmapStats.activeDays })}
-              </span>
-            )}
-            <button type="button" className="breakdown-link" onClick={onOpenReports}>
-              <span>{t("完整报告")}</span>
-              <CaretRight size={12} weight="bold" aria-hidden="true" />
-            </button>
-          </div>
+          <button type="button" className="breakdown-link" onClick={onOpenReports}>
+            <span>{t("完整报告")}</span>
+            <CaretRight size={12} weight="bold" aria-hidden="true" />
+          </button>
         </div>
         {!report || report.status === "loading" ? (
           <p className="cost-note">{t("正在读取近 26 周活动记录…")}</p>
         ) : !report.data || report.data.loadError ? (
           <p className="cost-note">{t("本地账本读取失败，活动热力图暂不可用。")}</p>
         ) : (
-          <ActivityHeatmapGrid
-            days={report.data.days}
-            agentId={selectedAgent}
-            monthsPosition="bottom"
-            showFooterSummary={false}
-            className="heatmap-block--bento"
-            stats={heatmapStats}
-          />
+          <div className="bento-activity">
+            {heatmapStats && (
+              <span className="bento-heatmap-stat">
+                <strong>{compactTokens(heatmapStats.totalTokens)}</strong> tokens · {t("{count} 天活跃", { count: heatmapStats.activeDays })}
+              </span>
+            )}
+            <ActivityHeatmapGrid
+              days={report.data.days}
+              agentId={selectedAgent}
+              monthsPosition="bottom"
+              showFooterSummary={false}
+              className="heatmap-block--bento"
+              stats={heatmapStats}
+            />
+          </div>
         )}
       </article>
 
@@ -601,19 +618,16 @@ function BreakdownSection({ snapshot, report, selectedAgent, onOpenModelSpeed, o
                 const displayName = modelDisplayName(entry.model);
                 return (
                   <li key={`${entry.agent}-${entry.model}`}>
-                    <i
-                      className="model-dot"
-                      style={{ backgroundColor: AGENT_META[entry.agent]?.accent || "#74767a" }}
-                      aria-hidden="true"
-                    />
-                    <span className="model-name" title={`${displayName} · ${agentLabel}`}>
-                      <span>{displayName}</span>
-                      <small className="model-agent-tag">{agentLabel}</small>
+                    <span className="model-source" title={agentLabel}>
+                      {AGENT_META[entry.agent] ? <AgentMark agentId={entry.agent} /> : <i className="model-dot" />}
+                      <span className="sr-only">{agentLabel}</span>
                     </span>
+                    <span className="model-name" title={`${displayName} · ${agentLabel}`}>{displayName}</span>
                     <span className="model-track" aria-hidden="true">
-                      <i style={{ transform: `scaleX(${entry.tokens / modelMax})`, backgroundColor: AGENT_META[entry.agent]?.accent || "#74767a" }} />
+                      <i style={{ transform: `scaleX(${entry.share / 100})`, backgroundColor: AGENT_META[entry.agent]?.accent || "#74767a" }} />
                     </span>
-                    <em>{compactTokens(entry.tokens)} · {entry.share.toFixed(1)}%</em>
+                    <em>{compactTokens(entry.tokens)}</em>
+                    <strong>{entry.share.toFixed(1)}%</strong>
                   </li>
                 );
               })}
@@ -622,7 +636,7 @@ function BreakdownSection({ snapshot, report, selectedAgent, onOpenModelSpeed, o
             <p className="cost-note">{t("当前周期仅有响应速度采样记录，点击右上角查看速率明细。")}</p>
           )}
           {volumeModels.length > MODEL_PREVIEW_COUNT && (
-            <button type="button" className="project-expand" onClick={() => setShowAllModels((value) => !value)}>
+            <button type="button" className="project-expand" aria-expanded={showAllModels} onClick={() => setShowAllModels((value) => !value)}>
               {showAllModels ? t("收起") : t("显示全部 {count} 个模型", { count: volumeModels.length })}
             </button>
           )}
