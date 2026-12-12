@@ -5647,7 +5647,7 @@ html:has(.strip-detail-popup) #root::after {
     position: fixed;
   }
   .app-shell:has(> .bento-topbar) .expanded-drag-region { height: 12px; }
-  .app-shell:has(> .bento-topbar) .expanded-refresh--mac ~ .sidebar { padding-right: 60px; }
+  .app-shell:has(> .bento-topbar) :where(.expanded-refresh--mac) ~ .sidebar { padding-right: 60px; }
   .bento-topbar, .expanded-refresh--mac ~ .bento-topbar {
     position: relative;
     z-index: 1;

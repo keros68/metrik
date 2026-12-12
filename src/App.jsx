@@ -665,8 +665,9 @@ function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widg
     const card = quotaCardRefs.current[selectedAgent];
     const inspector = card?.closest(".inspector");
     // 单列布局由整页滚动，切换筛选时保留当前图表位置。
-    if (!inspector || inspector.scrollHeight <= inspector.clientHeight) return;
-    card.scrollIntoView({
+    if (!inspector || getComputedStyle(inspector).overflowY === "visible") return;
+    if (inspector.scrollHeight <= inspector.clientHeight) return;
+    card.scrollIntoView?.({
       block: "nearest",
       behavior: "smooth",
     });
