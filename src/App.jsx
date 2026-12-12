@@ -303,7 +303,6 @@ function OverviewTopbar({
               type="button"
               key={agent.id}
               className={`bento-agent-pill ${isSelected ? "is-selected" : ""}`}
-              style={{ "--pill-accent": meta.accent }}
               aria-pressed={isSelected}
               onClick={() => onSelectAgent(isSelected ? "all" : agent.id)}
             >
@@ -663,7 +662,12 @@ function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widg
   const hasSelectedQuotaCard = selectedAgent !== "all" && chosen.has(selectedAgent) && Boolean(AGENT_META[selectedAgent]);
   useEffect(() => {
     if (!hasSelectedQuotaCard) return;
-    quotaCardRefs.current[selectedAgent]?.scrollIntoView?.({
+    const card = quotaCardRefs.current[selectedAgent];
+    const inspector = card?.closest(".inspector");
+    // 单列布局由整页滚动，切换筛选时保留当前图表位置。
+    if (!inspector || getComputedStyle(inspector).overflowY === "visible") return;
+    if (inspector.scrollHeight <= inspector.clientHeight) return;
+    card.scrollIntoView?.({
       block: "nearest",
       behavior: "smooth",
     });
@@ -688,10 +692,7 @@ function Inspector({ snapshot, selectedAgent, onSelectAgent, onOpenSources, widg
     .sort((left, right) => right.tokens - left.tokens);
   return (
     <aside className="inspector" aria-label={t("配额与 Agent 明细")}>
-      <div
-        className={`quota-groups ${hasSelectedQuotaCard ? "quota-groups--filtered" : ""}`}
-        aria-label={t("各 Agent 官方配额")}
-      >
+      <div className="quota-groups" aria-label={t("各 Agent 官方配额")}>
         {/* 严格按勾选，顺序即勾选顺序。配额卡是实时状态而非历史用量，没勾就
             不该冒出来——哪怕它确有官方额度来源。勾了但没有来源的仍占一行，
             "暂无可靠来源"本身是有效信息。 */}
@@ -2299,16 +2300,15 @@ export function App() {
 
         {activeNav === "overview" ? (
           <>
+            <OverviewTopbar
+              snapshot={snapshot}
+              selectedAgent={selectedAgent}
+              onSelectAgent={setSelectedAgent}
+              widgetAgents={widgetAgents}
+              period={period}
+              onPeriodChange={setPeriod}
+            />
             <main className="dashboard dashboard--bento">
-              <OverviewTopbar
-                snapshot={snapshot}
-                selectedAgent={selectedAgent}
-                onSelectAgent={setSelectedAgent}
-                widgetAgents={widgetAgents}
-                period={period}
-                onPeriodChange={setPeriod}
-              />
-
               <article className="bento-hero-card">
                 <div className="bento-hero-top">
                   <header className="hero-copy">

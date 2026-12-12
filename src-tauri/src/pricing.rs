@@ -49,7 +49,7 @@
 //! 都按同一模型的官方第一方 API 价估算（成本页始终标注为估算，不与官方账单
 //! 混淆）。不借第三方转售价、不映射到别的模型，见 SUBSCRIPTION_ALIASES。
 //!
-//! 缓存口径：OpenAI 的 prompt 缓存写入不计费（LiteLLM 里无该字段 → 记 0）；
+//! 缓存口径：OpenAI 按各模型公布的短时缓存写入价估算，无单独写入价时记 0。
 //! Anthropic 按 TTL 分级，LiteLLM 给的是最常见的 5 分钟档，1 小时档更贵——
 //! 长 TTL 场景会低估。moonshot / zai / gemini 的缓存写入 LiteLLM 同样无字段，
 //! 记 0。这是估算，不是账单。
@@ -119,7 +119,8 @@ const HY4_FLASH_STANDARD_RATE: Pricing = Pricing {
 ///   下线前的峰段价（v4-flash 2026-08-20 核对；vision-exp 2026-08-21 上线即与
 ///   v4-flash 同价，见 2026-08-28 的定价页存档）。此后旧名按 deepseek-flash
 ///   计费，见 RETIRED_ROUTES。
-/// - glm-5.3-flashx-legal：Z.ai 官方定价页 docs.z.ai/guides/overview/pricing。
+/// - gpt-6.3-astra-healthcare：OpenAI 官方 Healthcare 定价，缓存写入取 30 分钟档。
+///   https://developers.openai.com/api/docs/pricing.md
 /// - qwen3.8-max / qwen4-max：阿里云百炼新加坡国际部署费率，缓存读采用隐式缓存价。
 ///   https://www.alibabacloud.com/help/en/model-studio/qwen3-8-max
 ///   https://www.alibabacloud.com/help/en/model-studio/qwen4-max
@@ -163,12 +164,12 @@ const MANUAL_PRICING: &[(&str, Pricing)] = &[
         },
     ),
     (
-        "glm-5.3-flashx-legal",
+        "gpt-6.3-astra-healthcare",
         Pricing {
-            input: 0.37,
-            cache_read: 0.075,
-            cache_write: 0.0,
-            output: 1.25,
+            input: 8.0,
+            cache_read: 0.4,
+            cache_write: 10.0,
+            output: 40.0,
         },
     ),
     ("hy4", HY4_STANDARD_RATE),
@@ -378,7 +379,8 @@ pub fn price_for(model: &str, occurred_at_ms: i64) -> Option<Pricing> {
 /// （调用方归入 unpriced，不得臆造价格）。见模块文档：只精确匹配，日期快照
 /// 后缀与明确别名除外。时间戳决定分时折扣、退役路由和定期调价。
 ///
-/// https://developers.openai.com/api/docs/pricing.md (2026-11-12).
+/// https://developers.openai.com/api/docs/pricing.md
+/// https://docs.grok.com/developers/release-notes
 /// Only validated request sizes select the long-context tier; missing evidence
 /// retains the base estimate rather than using cumulative session counters.
 pub fn price_for_request(
@@ -387,32 +389,68 @@ pub fn price_for_request(
     request_input_tokens: Option<i64>,
 ) -> Option<Pricing> {
     let (canonical, base) = resolve(model, occurred_at_ms)?;
-    let mut price = if in_off_peak(canonical, occurred_at_ms) {
+    // https://developers.openai.com/api/docs/changelog (Aug 21, 2026)
+    // Sol's promotion ran Aug 21 through Nov 30, 2026. Use UTC midnight
+    // for date-only announcements, as for the Gemini price changes.
+    let sol = matches!(
+        canonical,
+        "gpt-5.6-sol" | "gpt-5.6" | "gpt-daybreak-blue-latest" | "daybreak-blue-latest"
+    );
+    let mut price = if sol && (1_787_270_400_000..1_796_083_200_000).contains(&occurred_at_ms) {
+        Pricing {
+            input: 4.0,
+            cache_read: 0.4,
+            cache_write: 5.0,
+            output: 20.0,
+        }
+    } else if in_off_peak(canonical, occurred_at_ms) {
         base.halved()
     } else {
         base
     };
     let input = request_input_tokens.unwrap_or_default();
-    if input > 272_000 {
-        match canonical {
-            "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-6-astra" | "gpt-6-sol"
-            | "gpt-6-luna" | "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6.2-astra" | "gpt-6.2-sol" => {
-                price.input *= 2.0;
-                price.cache_read *= 2.0;
-                price.cache_write *= 2.0;
-                price.output *= 1.5;
-            }
-            // The long-context table publishes input, cache read and output only.
-            "gpt-6-cyber" => {
-                price = Pricing {
-                    input: 40.0,
-                    cache_read: 4.0,
-                    cache_write: 0.0,
-                    output: 150.0,
-                };
-            }
-            _ => {}
-        }
+    let grok_long = input > 200_000
+        && matches!(
+            canonical,
+            "grok-4.6" | "grok-4.6-latest" | "grok-4.7" | "grok-4.7-latest"
+        );
+    let openai_long = input > 272_000
+        && (sol
+            || matches!(
+                canonical,
+                "gpt-5.4"
+                    | "gpt-5.4-2026-03-05"
+                    | "gpt-5.4-pro"
+                    | "gpt-5.4-pro-2026-03-05"
+                    | "gpt-5.5"
+                    | "gpt-5.5-2026-04-23"
+                    | "gpt-5.5-pro"
+                    | "gpt-5.5-pro-2026-04-23"
+                    | "gpt-5.6-terra"
+                    | "gpt-5.6-luna"
+                    | "gpt-6-astra"
+                    | "gpt-6-sol"
+                    | "gpt-6-luna"
+                    | "gpt-6-cyber"
+                    | "gpt-6-rosalind"
+                    | "gpt-6-astra-law"
+                    | "gpt-6-astra-healthcare"
+                    | "gpt-6.1-sol"
+                    | "gpt-6.1-sol-healthcare"
+                    | "gpt-6.1-terra"
+                    | "gpt-6.2-astra"
+                    | "gpt-6.2-astra-healthcare"
+                    | "gpt-6.2-astra-law"
+                    | "gpt-6.2-sol"
+                    | "gpt-6.2-sol-healthcare"
+                    | "gpt-6.3-astra"
+                    | "gpt-6.3-astra-healthcare"
+            ));
+    if grok_long || openai_long {
+        price.input *= 2.0;
+        price.cache_read *= 2.0;
+        price.cache_write *= 2.0;
+        price.output *= if grok_long { 2.0 } else { 1.5 };
     }
     Some(price)
 }
@@ -599,7 +637,23 @@ mod tests {
     #[test]
     fn openai_models_use_long_context_rates_only_with_request_evidence() {
         for (model, standard, long) in [
-            ("gpt-5.6-sol", (4.0, 0.4, 5.0, 20.0), (8.0, 0.8, 10.0, 30.0)),
+            ("gpt-5.4", (2.5, 0.25, 0.0, 15.0), (5.0, 0.5, 0.0, 22.5)),
+            (
+                "gpt-5.4-pro",
+                (30.0, 30.0, 0.0, 180.0),
+                (60.0, 60.0, 0.0, 270.0),
+            ),
+            ("gpt-5.5", (5.0, 0.5, 0.0, 30.0), (10.0, 1.0, 0.0, 45.0)),
+            (
+                "gpt-5.5-pro",
+                (30.0, 30.0, 0.0, 180.0),
+                (60.0, 60.0, 0.0, 270.0),
+            ),
+            (
+                "gpt-5.6-sol",
+                (5.0, 0.5, 6.25, 30.0),
+                (10.0, 1.0, 12.5, 45.0),
+            ),
             (
                 "gpt-5.6-terra",
                 (2.0, 0.2, 2.5, 12.0),
@@ -613,9 +667,24 @@ mod tests {
             (
                 "gpt-6-cyber",
                 (20.0, 2.0, 25.0, 100.0),
-                (40.0, 4.0, 0.0, 150.0),
+                (40.0, 4.0, 50.0, 150.0),
             ),
             ("gpt-6-sol", (2.0, 0.2, 2.5, 10.0), (4.0, 0.4, 5.0, 15.0)),
+            (
+                "gpt-6-rosalind",
+                (10.0, 1.0, 12.5, 50.0),
+                (20.0, 2.0, 25.0, 75.0),
+            ),
+            (
+                "gpt-6-astra-law",
+                (10.0, 1.0, 0.0, 50.0),
+                (20.0, 2.0, 0.0, 75.0),
+            ),
+            (
+                "gpt-6.2-astra-law",
+                (8.0, 0.4, 10.0, 40.0),
+                (16.0, 0.8, 20.0, 60.0),
+            ),
             ("gpt-6.1-sol", (2.0, 0.1, 2.5, 10.0), (4.0, 0.2, 5.0, 15.0)),
             (
                 "gpt-6.1-terra",
@@ -633,6 +702,36 @@ mod tests {
                 (16.0, 0.8, 20.0, 60.0),
             ),
             ("gpt-6.2-sol", (2.0, 0.1, 2.5, 10.0), (4.0, 0.2, 5.0, 15.0)),
+            (
+                "gpt-6.3-astra",
+                (8.0, 0.4, 10.0, 40.0),
+                (16.0, 0.8, 20.0, 60.0),
+            ),
+            (
+                "gpt-6-astra-healthcare",
+                (10.0, 1.0, 0.0, 50.0),
+                (20.0, 2.0, 0.0, 75.0),
+            ),
+            (
+                "gpt-6.1-sol-healthcare",
+                (2.0, 0.1, 0.0, 10.0),
+                (4.0, 0.2, 0.0, 15.0),
+            ),
+            (
+                "gpt-6.2-astra-healthcare",
+                (8.0, 0.4, 10.0, 40.0),
+                (16.0, 0.8, 20.0, 60.0),
+            ),
+            (
+                "gpt-6.2-sol-healthcare",
+                (2.0, 0.1, 2.5, 10.0),
+                (4.0, 0.2, 5.0, 15.0),
+            ),
+            (
+                "gpt-6.3-astra-healthcare",
+                (8.0, 0.4, 10.0, 40.0),
+                (16.0, 0.8, 20.0, 60.0),
+            ),
         ] {
             let base = price_for_request(model, 0, Some(272_000)).unwrap();
             assert_eq!(
@@ -656,6 +755,66 @@ mod tests {
                 ),
                 standard
             );
+        }
+    }
+
+    #[test]
+    fn dated_openai_models_use_the_same_request_threshold_as_their_base_models() {
+        for (snapshot, model) in [
+            ("gpt-5.4-2026-03-05", "gpt-5.4"),
+            ("gpt-5.4-pro-2026-03-05", "gpt-5.4-pro"),
+            ("gpt-5.5-2026-04-23", "gpt-5.5"),
+            ("gpt-5.5-pro-2026-04-23", "gpt-5.5-pro"),
+        ] {
+            for input in [None, Some(272_000), Some(272_001)] {
+                let rates = |name| {
+                    let p = price_for_request(name, ANY_TIME_MS, input).unwrap();
+                    (p.input, p.cache_read, p.cache_write, p.output)
+                };
+                assert_eq!(rates(snapshot), rates(model), "{snapshot} {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sol_promotion_applies_only_to_usage_inside_the_published_dates() {
+        let start = 1_787_270_400_000;
+        let end = 1_796_083_200_000;
+        for model in [
+            "gpt-5.6-sol",
+            "GPT-5.6",
+            "daybreak-blue-latest",
+            "gpt-daybreak-blue-latest",
+        ] {
+            let rate = |at, input| {
+                let p = price_for_request(model, at, input).unwrap();
+                (p.input, p.cache_read, p.cache_write, p.output)
+            };
+            for at in [start - 1, end] {
+                assert_eq!(rate(at, None), (5., 0.5, 6.25, 30.), "{model}");
+                assert_eq!(rate(at, Some(272_001)), (10., 1., 12.5, 45.), "{model}");
+            }
+            for at in [start, end - 1] {
+                assert_eq!(rate(at, Some(272_000)), (4., 0.4, 5., 20.), "{model}");
+                assert_eq!(rate(at, Some(272_001)), (8., 0.8, 10., 30.), "{model}");
+            }
+        }
+    }
+
+    #[test]
+    fn current_minimax_and_grok_rates_use_exact_model_ids() {
+        let m4 = price_for("MiniMax-M4", ANY_TIME_MS).unwrap();
+        assert_eq!(
+            (m4.input, m4.cache_read, m4.cache_write, m4.output),
+            (0.8, 0.05, 0., 3.1)
+        );
+        for model in ["grok-4.6", "grok-4.6-latest", "grok-4.7", "grok-4.7-latest"] {
+            for size in [None, Some(200_000)] {
+                let p = price_for_request(model, ANY_TIME_MS, size).unwrap();
+                assert_eq!((p.input, p.cache_read, p.output), (2., 0.5, 6.), "{model}");
+            }
+            let p = price_for_request(model, ANY_TIME_MS, Some(200_001)).unwrap();
+            assert_eq!((p.input, p.cache_read, p.output), (4., 1., 12.), "{model}");
         }
     }
 
@@ -764,13 +923,7 @@ mod tests {
         // 订阅 coding plan 的专属 ID 没有官方按 token 价目：不得借第三方
         // 转售价或同系模型的价格蒙混（Kimi Code 订阅等）。
         assert!(price_for("kimi-code/kimi-for-coding", ANY_TIME_MS).is_none());
-        for model in [
-            "glm-5.4",
-            "GLM-5.4",
-            "glm-5.4[1m]",
-            "gpt-5.3-codex-spark",
-            "qwen4-max-preview",
-        ] {
+        for model in ["glm-5.4[1m]", "gpt-5.3-codex-spark", "qwen4-max-preview"] {
             assert!(price_for(model, ANY_TIME_MS).is_none(), "{model}");
         }
         // 有 -preview 后缀的官方价也不补给稳定版名字。
@@ -789,6 +942,13 @@ mod tests {
 
     #[test]
     fn glm_priced_from_official_rates_including_case_alias() {
+        for model in ["glm-5.4", "GLM-5.4"] {
+            let p = price_for(model, ANY_TIME_MS).expect("GLM-5.4 priced");
+            assert_eq!(
+                (p.input, p.cache_read, p.cache_write, p.output),
+                (1.4, 0.26, 0., 4.4)
+            );
+        }
         // z.ai 官方定价页（2026-07-20 核对）：glm-5.2 输入 $1.4、缓存 $0.26、
         // 输出 $4.4；glm-5-turbo 输入 $1.2、缓存 $0.24、输出 $4.0。
         let direct = price_for("glm-5.2", ANY_TIME_MS).expect("glm-5.2 priced");
