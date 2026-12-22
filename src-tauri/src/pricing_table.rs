@@ -8,12 +8,16 @@
 //!
 //! 两源分歧（表内采用 LiteLLM 值；字段顺序 input / cache_read / cache_write / output）。
 //! 涉及实际计价的条目应回官方定价页核对，确认后在 MANUAL_PRICING 覆盖或无需处理：
-//! - gemini-2.5-pro（input、cache_read、output）：LiteLLM 1.25 / 0.125 / 0.0 / 10.0；models.dev 0.75 / 0.075 / 0.0 / 3.75
+//! - gemini-2.5-pro（input、cache_read、output）：LiteLLM 1.25 / 0.125 / 0.0 / 10.0；models.dev 1.5 / 0.15 / 0.0 / 7.5
+//! - gemini-3.6-flash（input、cache_read、output）：LiteLLM 0.75 / 0.075 / 0.0 / 3.75；models.dev 1.5 / 0.15 / 0.0 / 7.5
+//! - gemini-3.7-flash（input、cache_read、output）：LiteLLM 0.75 / 0.075 / 0.0 / 3.75；models.dev 1.5 / 0.15 / 0.0 / 7.5
+//! - gemini-3.8-flash（input、cache_read、output）：LiteLLM 0.75 / 0.075 / 0.0 / 3.75；models.dev 1.5 / 0.15 / 0.0 / 7.5
+//! - gemini-flash-latest（input、cache_read、output）：LiteLLM 0.75 / 0.075 / 0.0 / 3.75；models.dev 1.5 / 0.15 / 0.0 / 7.5
 
 use super::Pricing;
 
 /// 价格表的生成日期，透传给前端做"估算截至"标注。
-pub const PRICING_AS_OF: &str = "2026-12-12";
+pub const PRICING_AS_OF: &str = "2026-12-22";
 
 // 每行一个模型：rustfmt 会把它拆成每条六行（近千行），生成结果与格式化结果
 // 互相打架。这是生成文件，保持一行一条更好读也更好 diff。
@@ -29,6 +33,7 @@ pub const PRICING_TABLE: &[(&str, Pricing)] = &[
     ("MiniMax-M3", Pricing { input: 0.3, cache_read: 0.06, cache_write: 0.0, output: 1.2 }),
     ("MiniMax-M3.1-Flash", Pricing { input: 0.15, cache_read: 0.015, cache_write: 0.0, output: 0.6 }),
     ("MiniMax-M4", Pricing { input: 0.8, cache_read: 0.05, cache_write: 0.0, output: 3.1 }), // models.dev
+    ("MiniMax-M4-Highspeed", Pricing { input: 1.6, cache_read: 0.1, cache_write: 0.0, output: 6.2 }), // models.dev
     ("chat-latest", Pricing { input: 5.0, cache_read: 0.5, cache_write: 0.0, output: 30.0 }),
     ("claude-fable-5", Pricing { input: 10.0, cache_read: 1.0, cache_write: 12.5, output: 50.0 }),
     ("claude-fable-5-1", Pricing { input: 10.0, cache_read: 0.25, cache_write: 12.5, output: 50.0 }),
@@ -45,10 +50,12 @@ pub const PRICING_TABLE: &[(&str, Pricing)] = &[
     ("claude-opus-4-8", Pricing { input: 5.0, cache_read: 0.5, cache_write: 6.25, output: 25.0 }),
     ("claude-opus-5", Pricing { input: 5.0, cache_read: 0.5, cache_write: 6.25, output: 25.0 }),
     ("claude-opus-5-5", Pricing { input: 4.0, cache_read: 0.2, cache_write: 5.0, output: 20.0 }),
+    ("claude-opus-5-6", Pricing { input: 4.0, cache_read: 0.2, cache_write: 5.0, output: 20.0 }),
     ("claude-sonnet-4-5", Pricing { input: 3.0, cache_read: 0.3, cache_write: 3.75, output: 15.0 }),
     ("claude-sonnet-4-6", Pricing { input: 3.0, cache_read: 0.3, cache_write: 3.75, output: 15.0 }),
     ("claude-sonnet-5", Pricing { input: 2.0, cache_read: 0.2, cache_write: 2.5, output: 10.0 }),
     ("claude-sonnet-5-5", Pricing { input: 2.0, cache_read: 0.1, cache_write: 2.5, output: 10.0 }),
+    ("claude-sonnet-5-6", Pricing { input: 2.0, cache_read: 0.1, cache_write: 2.5, output: 10.0 }),
     ("daybreak-blue-latest", Pricing { input: 5.0, cache_read: 0.5, cache_write: 6.25, output: 30.0 }),
     ("daybreak-red-latest", Pricing { input: 12.5, cache_read: 1.25, cache_write: 15.625, output: 75.0 }),
     ("gemini-2.5-flash", Pricing { input: 0.3, cache_read: 0.03, cache_write: 0.0, output: 2.5 }),
@@ -70,6 +77,7 @@ pub const PRICING_TABLE: &[(&str, Pricing)] = &[
     ("gemini-4-neon", Pricing { input: 3.0, cache_read: 0.15, cache_write: 0.0, output: 15.0 }),
     ("gemini-flash-latest", Pricing { input: 0.75, cache_read: 0.075, cache_write: 0.0, output: 3.75 }),
     ("gemini-flash-lite-latest", Pricing { input: 0.3, cache_read: 0.03, cache_write: 0.0, output: 2.5 }),
+    ("gemini-helium", Pricing { input: 1.5, cache_read: 0.075, cache_write: 0.0, output: 7.5 }),
     ("gemini-pro-latest", Pricing { input: 2.0, cache_read: 0.2, cache_write: 0.0, output: 12.0 }),
     ("glm-4.6", Pricing { input: 0.6, cache_read: 0.11, cache_write: 0.0, output: 2.2 }),
     ("glm-4.6v", Pricing { input: 0.3, cache_read: 0.05, cache_write: 0.0, output: 0.9 }), // models.dev
@@ -131,17 +139,22 @@ pub const PRICING_TABLE: &[(&str, Pricing)] = &[
     ("gpt-6-astra-law", Pricing { input: 10.0, cache_read: 1.0, cache_write: 0.0, output: 50.0 }),
     ("gpt-6-cyber", Pricing { input: 20.0, cache_read: 2.0, cache_write: 25.0, output: 100.0 }),
     ("gpt-6-luna", Pricing { input: 0.1, cache_read: 0.01, cache_write: 0.125, output: 0.5 }),
+    ("gpt-6-luna-healthcare", Pricing { input: 0.1, cache_read: 0.01, cache_write: 0.125, output: 0.5 }),
     ("gpt-6-rosalind", Pricing { input: 10.0, cache_read: 1.0, cache_write: 12.5, output: 50.0 }),
     ("gpt-6-sol", Pricing { input: 2.0, cache_read: 0.2, cache_write: 2.5, output: 10.0 }),
     ("gpt-6.1-sol", Pricing { input: 2.0, cache_read: 0.1, cache_write: 2.5, output: 10.0 }),
     ("gpt-6.1-sol-healthcare", Pricing { input: 2.0, cache_read: 0.1, cache_write: 0.0, output: 10.0 }),
     ("gpt-6.1-terra", Pricing { input: 1.0, cache_read: 0.05, cache_write: 1.25, output: 5.0 }),
+    ("gpt-6.1-terra-healthcare", Pricing { input: 1.0, cache_read: 0.05, cache_write: 1.25, output: 5.0 }),
     ("gpt-6.2-astra", Pricing { input: 8.0, cache_read: 0.4, cache_write: 10.0, output: 40.0 }),
     ("gpt-6.2-astra-healthcare", Pricing { input: 8.0, cache_read: 0.4, cache_write: 10.0, output: 40.0 }),
     ("gpt-6.2-astra-law", Pricing { input: 8.0, cache_read: 0.4, cache_write: 10.0, output: 40.0 }),
+    ("gpt-6.2-cyber", Pricing { input: 40.0, cache_read: 2.0, cache_write: 50.0, output: 200.0 }),
     ("gpt-6.2-sol", Pricing { input: 2.0, cache_read: 0.1, cache_write: 2.5, output: 10.0 }),
     ("gpt-6.2-sol-healthcare", Pricing { input: 2.0, cache_read: 0.1, cache_write: 2.5, output: 10.0 }),
     ("gpt-6.3-astra", Pricing { input: 8.0, cache_read: 0.4, cache_write: 10.0, output: 40.0 }),
+    ("gpt-6.3-astra-healthcare", Pricing { input: 8.0, cache_read: 0.4, cache_write: 10.0, output: 40.0 }),
+    ("gpt-6.3-astra-law", Pricing { input: 8.0, cache_read: 0.4, cache_write: 10.0, output: 40.0 }),
     ("gpt-daybreak-blue-latest", Pricing { input: 5.0, cache_read: 0.5, cache_write: 6.25, output: 30.0 }),
     ("gpt-daybreak-red-latest", Pricing { input: 12.5, cache_read: 1.25, cache_write: 15.625, output: 75.0 }),
     ("grok-4.20-0309-non-reasoning", Pricing { input: 1.25, cache_read: 0.2, cache_write: 0.0, output: 2.5 }),

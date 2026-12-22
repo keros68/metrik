@@ -107,7 +107,7 @@ const ACTIVE_FAMILIES = [
   // Gemini：2.5 三兄弟仍在 Antigravity/OpenCode 的窗口内；3 起整代保留；
   // -latest 别名跟着当前代走。audio/image/robotics/deep-research 不是
   // coding agent 会记的模型，不收。
-  /^gemini-(2\.5-(pro|flash|flash-lite)$|3|4|flash-latest$|pro-latest$|flash-lite-latest$)/,
+  /^gemini-(2\.5-(pro|flash|flash-lite)$|3|4|helium$|flash-latest$|pro-latest$|flash-lite-latest$)/,
   // GLM：4.6（2025-10）起；4.5 家族已整代滑出。
   /^glm-(4\.[6-9]|5)/,
   // Kimi：k2.5（2025-10）起；moonshot-v1-* 是上古 openai 兼容端点。
@@ -220,7 +220,9 @@ const litellmRows = Object.entries(litellm)
 // models.dev 的 cost 已是每百万 token；只取 cost 顶层的基础档，
 // context_over_200k / tiers 这类长上下文加价档与 LiteLLM 口径一致地忽略。
 const modelsDevRows = MODELS_DEV_PROVIDERS.flatMap((provider) =>
-  Object.entries(modelsDev[provider]?.models ?? {}).map(([model, entry]) => ({ model, entry })),
+  Object.entries(modelsDev[provider]?.models ?? {})
+    .filter(([model]) => provider !== "minimax" || /^minimax-/i.test(model))
+    .map(([model, entry]) => ({ model, entry })),
 )
   // 只收输出纯文本的模型：图像、语音、实时音频模型按其他单位计费，
   // 其 token 价不能代表实际花费（对应 LiteLLM 侧的 mode 过滤）。
