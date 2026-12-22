@@ -119,8 +119,8 @@ const HY4_FLASH_STANDARD_RATE: Pricing = Pricing {
 ///   下线前的峰段价（v4-flash 2026-08-20 核对；vision-exp 2026-08-21 上线即与
 ///   v4-flash 同价，见 2026-08-28 的定价页存档）。此后旧名按 deepseek-flash
 ///   计费，见 RETIRED_ROUTES。
-/// - gpt-6.3-astra-healthcare：OpenAI 官方 Healthcare 定价，缓存写入取 30 分钟档。
-///   https://developers.openai.com/api/docs/pricing.md
+/// - Kimi K3.2 Flash：按官方公布的美元单价估算 Kimi Code 用量，缓存写入取 5 分钟档。
+///   https://www.kimi.com/en/blog/kimi-k3-2-flash
 /// - qwen3.8-max / qwen4-max：阿里云百炼新加坡国际部署费率，缓存读采用隐式缓存价。
 ///   https://www.alibabacloud.com/help/en/model-studio/qwen3-8-max
 ///   https://www.alibabacloud.com/help/en/model-studio/qwen4-max
@@ -164,12 +164,12 @@ const MANUAL_PRICING: &[(&str, Pricing)] = &[
         },
     ),
     (
-        "gpt-6.3-astra-healthcare",
+        "kimi-k3.2-flash",
         Pricing {
-            input: 8.0,
-            cache_read: 0.4,
-            cache_write: 10.0,
-            output: 40.0,
+            input: 0.3,
+            cache_read: 0.006,
+            cache_write: 0.3,
+            output: 1.2,
         },
     ),
     ("hy4", HY4_STANDARD_RATE),
@@ -337,9 +337,8 @@ const SCHEDULED_PRICE_CHANGES: &[(&str, i64, Pricing, Pricing)] = &[
 ///   alignment.openai.com/auto-review 明写「Auto-review uses GPT-5.4 Thinking
 ///   (low reasoning)」（2026-08-20 核对），故按 gpt-5.4 官方 API 价估算。
 ///
-/// - DeepSeek 定价页「模型版本」一栏的版本名：DeepSeek-V4-Flash-0731、
-///   DeepSeek-V4-Pro-0813 与 DeepSeek-V4.1-Flash-1017。V4.1-Flash 的 1017
-///   更新沿用 Flash 费率（api-docs.deepseek.com/news/news261017/）。
+/// - DeepSeek-V4-Flash-0731、DeepSeek-V4.1-Flash-1017 和 1214 按 Flash 计价，
+///   DeepSeek-V4-Pro-0813 按 Pro 计价。https://api-docs.deepseek.com/quick_start/pricing/
 ///
 /// 没有官方价的订阅 ID 继续 unpriced（kimi-for-coding → K2.8 Preview、
 /// kimi-code/k2.8-preview、kimi-code/k4 等），见上。
@@ -351,10 +350,13 @@ const SUBSCRIPTION_ALIASES: &[(&str, &str)] = &[
     ("kimi-code/k3", "kimi-k3"),
     ("kimi-code/k3-256k", "kimi-k3"),
     ("k3", "kimi-k3"),
+    ("k3-256k", "kimi-k3"),
     ("kimi-code/k3.1-pro", "kimi-k3.1-pro"),
     ("kimi-code/k3.1-pro-highspeed", "kimi-k3.1-pro-highspeed"),
     ("k3.1-pro", "kimi-k3.1-pro"),
     ("k3.1-pro-highspeed", "kimi-k3.1-pro-highspeed"),
+    ("kimi-code/k3.2-flash", "kimi-k3.2-flash"),
+    ("k3.2-flash", "kimi-k3.2-flash"),
     (
         "kimi-code/kimi-for-coding-highspeed",
         "kimi-k2.7-code-highspeed",
@@ -367,6 +369,7 @@ const SUBSCRIPTION_ALIASES: &[(&str, &str)] = &[
     ("deepseek-v4.1-flash", "deepseek-flash"),
     ("deepseek-v4.1-flash-1017", "deepseek-flash"),
     ("DeepSeek-V4.1-Flash-1017", "deepseek-flash"),
+    ("deepseek-v4.1-flash-1214", "deepseek-flash"),
 ];
 
 /// 不带单次请求输入量的定价，即只按基础档计。
@@ -435,16 +438,20 @@ pub fn price_for_request(
                     | "gpt-6-rosalind"
                     | "gpt-6-astra-law"
                     | "gpt-6-astra-healthcare"
+                    | "gpt-6-luna-healthcare"
                     | "gpt-6.1-sol"
                     | "gpt-6.1-sol-healthcare"
                     | "gpt-6.1-terra"
+                    | "gpt-6.1-terra-healthcare"
                     | "gpt-6.2-astra"
                     | "gpt-6.2-astra-healthcare"
                     | "gpt-6.2-astra-law"
+                    | "gpt-6.2-cyber"
                     | "gpt-6.2-sol"
                     | "gpt-6.2-sol-healthcare"
                     | "gpt-6.3-astra"
                     | "gpt-6.3-astra-healthcare"
+                    | "gpt-6.3-astra-law"
             ));
     if grok_long || openai_long {
         price.input *= 2.0;
@@ -732,6 +739,26 @@ mod tests {
                 (8.0, 0.4, 10.0, 40.0),
                 (16.0, 0.8, 20.0, 60.0),
             ),
+            (
+                "gpt-6-luna-healthcare",
+                (0.1, 0.01, 0.125, 0.5),
+                (0.2, 0.02, 0.25, 0.75),
+            ),
+            (
+                "gpt-6.1-terra-healthcare",
+                (1.0, 0.05, 1.25, 5.0),
+                (2.0, 0.1, 2.5, 7.5),
+            ),
+            (
+                "gpt-6.2-cyber",
+                (40.0, 2.0, 50.0, 200.0),
+                (80.0, 4.0, 100.0, 300.0),
+            ),
+            (
+                "gpt-6.3-astra-law",
+                (8.0, 0.4, 10.0, 40.0),
+                (16.0, 0.8, 20.0, 60.0),
+            ),
         ] {
             let base = price_for_request(model, 0, Some(272_000)).unwrap();
             assert_eq!(
@@ -902,6 +929,27 @@ mod tests {
     }
 
     #[test]
+    fn published_model_rates_and_kimi_code_aliases() {
+        let flash = (0.3, 0.006, 0.3, 1.2);
+        for (model, expected) in [
+            ("claude-opus-5-6", (4.0, 0.2, 5.0, 20.0)),
+            ("claude-sonnet-5-6", (2.0, 0.1, 2.5, 10.0)),
+            ("gemini-helium", (1.5, 0.075, 0.0, 7.5)),
+            ("MiniMax-M4-Highspeed", (1.6, 0.1, 0.0, 6.2)),
+            ("kimi-k3.2-flash", flash),
+            ("kimi-code/k3.2-flash", flash),
+            ("k3.2-flash", flash),
+        ] {
+            let rate = price_for(model, ANY_TIME_MS).unwrap();
+            assert_eq!(
+                (rate.input, rate.cache_read, rate.cache_write, rate.output),
+                expected,
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
     fn claude_fable_and_mythos_5_2_use_the_published_api_rates() {
         for model in ["claude-fable-5-2", "claude-mythos-5-2"] {
             let price = price_for(model, ANY_TIME_MS).expect("priced");
@@ -1012,9 +1060,11 @@ mod tests {
         let aliased = price_for("kimi-code/k3", ANY_TIME_MS).expect("alias priced");
         assert_eq!(aliased.input, direct.input);
         assert_eq!(aliased.output, direct.output);
-        let capped = price_for("kimi-code/k3-256k", ANY_TIME_MS).expect("alias priced");
-        assert_eq!(capped.input, direct.input);
-        assert_eq!(capped.output, direct.output);
+        for model in ["kimi-code/k3-256k", "k3-256k"] {
+            let capped = price_for(model, ANY_TIME_MS).expect("alias priced");
+            assert_eq!(capped.input, direct.input);
+            assert_eq!(capped.output, direct.output);
+        }
         let bare = price_for("k3", ANY_TIME_MS).expect("alias priced");
         assert_eq!(bare.input, direct.input);
         assert_eq!(bare.output, direct.output);
@@ -1204,8 +1254,12 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_flash_1017_uses_the_same_peak_and_off_peak_rates() {
-        for model in ["deepseek-v4.1-flash-1017", "DeepSeek-V4.1-Flash-1017"] {
+    fn deepseek_flash_snapshots_use_the_same_peak_and_off_peak_rates() {
+        for model in [
+            "deepseek-v4.1-flash-1017",
+            "DeepSeek-V4.1-Flash-1017",
+            "DeepSeek-V4.1-Flash-1214",
+        ] {
             for (at_ms, expected) in [
                 (1_794_445_200_000, (0.3, 0.006, 1.2)),  // Thu 01:00 UTC
                 (1_794_456_000_000, (0.15, 0.003, 0.6)), // Thu 04:00 UTC
