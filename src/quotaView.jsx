@@ -69,6 +69,7 @@ export function quotaHasData(entry) {
 /// 缺 scope、限流……）；有原因就别再叫用户去开状态栏钩子——他多半已经开了
 /// 直连，而且不用 Claude Code 的人开了钩子也不会有数据。
 export function quotaEmptyCopy(entry, agentId, short = false) {
+  if (agentId === "workbuddy" && entry?.note) return short ? t("凭据已加密") : entry.note;
   if (entry?.note) return short ? t("直连查询失败") : t("直连查询失败 · 详见设置");
   if (agentId !== "claude") return short ? t("官方配额不可用") : t("暂无可靠来源");
   return short ? t("设置中开启状态栏钩子") : t("在设置中开启状态栏钩子后显示");
@@ -115,6 +116,7 @@ export function compactDisplayWindows(entry) {
 // 让官方配额与本地解析用量始终可区分。
 export function compactQuotaTooltip(agentId, windows, note = null) {
   if (!windows.length) {
+    if (agentId === "workbuddy" && note) return `WorkBuddy · ${note}`;
     const empty = t("{agent}：暂无可靠来源", { agent: AGENT_META[agentId].label });
     return note ? `${empty}\n${t("本次刷新：{note}", { note })}` : empty;
   }

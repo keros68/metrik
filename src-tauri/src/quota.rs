@@ -803,6 +803,8 @@ impl QuotaProvider for ClaudeQuota {
     }
 }
 
+pub(crate) const WORKBUDDY_ENCRYPTED: &str = "workbuddy_quota_encrypted";
+
 /// 走网络的官方配额（GLM / Kimi / Qoder / WorkBuddy / OpenCode Go / DeepSeek）：
 /// 一次实时 GET，凭据由各自的 fetch 自行从本机配置读取，没有凭据时返回错误而不是零值。
 struct HttpQuota {
@@ -821,6 +823,20 @@ impl QuotaProvider for HttpQuota {
 
     fn fetch(&self, timeout: Duration) -> Result<Vec<QuotaSample>> {
         (self.fetch)(timeout)
+    }
+
+    fn record_failure(&self, connection: &Connection, error: &anyhow::Error) -> Result<()> {
+        if self.adapter_id == "workbuddy" && error.is::<coding_quota::WorkbuddyEncrypted>() {
+            return storage::set_flag(connection, WORKBUDDY_ENCRYPTED, true);
+        }
+        self.clear_failure(connection)
+    }
+
+    fn clear_failure(&self, connection: &Connection) -> Result<()> {
+        if self.adapter_id == "workbuddy" && storage::get_flag(connection, WORKBUDDY_ENCRYPTED)? {
+            storage::set_flag(connection, WORKBUDDY_ENCRYPTED, false)?;
+        }
+        Ok(())
     }
 }
 
@@ -1153,6 +1169,25 @@ mod tests {
             CodexQuota.is_available(&env),
             app_server::codex_may_be_signed_in()
         );
+    }
+
+    #[test]
+    fn workbuddy_encryption_note_clears_on_success_or_another_failure() {
+        let db = memory_ledger();
+        let provider = registry()
+            .into_iter()
+            .find(|p| p.adapter_id() == "workbuddy")
+            .unwrap();
+        let encrypted = anyhow::Error::msg(coding_quota::WorkbuddyEncrypted);
+        provider.record_failure(&db, &encrypted).unwrap();
+        assert!(storage::get_flag(&db, WORKBUDDY_ENCRYPTED).unwrap());
+        provider.clear_failure(&db).unwrap();
+        assert!(!storage::get_flag(&db, WORKBUDDY_ENCRYPTED).unwrap());
+        provider.record_failure(&db, &encrypted).unwrap();
+        provider
+            .record_failure(&db, &anyhow::anyhow!("offline"))
+            .unwrap();
+        assert!(!storage::get_flag(&db, WORKBUDDY_ENCRYPTED).unwrap());
     }
 
     #[test]

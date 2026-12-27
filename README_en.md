@@ -42,7 +42,7 @@ The interface is available in English and Simplified Chinese. It follows the sys
 | Kimi (incl. Kimi Work desktop) | `~/.kimi-code`, `~/.kimi`, kimi-desktop data directory | ✅ 5-hour, weekly, monthly |
 | OpenCode | `~/.local/share/opencode/storage` | ✅ Go plan (OpenCode / pi auth.json) |
 | Antigravity | `~/.gemini/antigravity/conversations` (2.x local conversation databases; older IDE builds fall back to the language server RPC) | ✅ CLI statusLine hook |
-| WorkBuddy / CodeBuddy | `~/.codebuddy/projects`, `~/.workbuddy/projects` | ✅ Official credits |
+| WorkBuddy / CodeBuddy | `~/.codebuddy/projects`, `~/.workbuddy/projects` | Official credits (requires plaintext sign-in credentials) |
 | Qoder | — | ✅ Official credits |
 | Grok Build | `~/.grok/sessions/**/updates.jsonl` | ✅ Weekly credits (CLI log snapshot) |
 | Grok Bot | — | ✅ Shared credit pool, weekly window (enable in settings, Windows only) |

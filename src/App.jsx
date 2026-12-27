@@ -958,6 +958,9 @@ function SourceDrawer({ snapshot, onClose, onRebuildLedger, rebuildState }) {
               <div>
                 <strong>{source.label}</strong>
                 <p>{conciseSourceDetail(source)}</p>
+                {source.id === "workbuddy-local" && agentQuotaFor(snapshot, "workbuddy").note && (
+                  <p>{t("WorkBuddy 登录凭据已加密，本地用量统计不受影响。请在 WorkBuddy「设置 → 套餐与积分」查看剩余额度。")}</p>
+                )}
               </div>
               <span className={`quality-badge quality-badge--${source.quality}`}>{conciseQualityLabel(source)}</span>
             </article>

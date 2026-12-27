@@ -43,6 +43,8 @@ export default {
   "{count} 小时前": "{count}h ago",
   "{count} 天前": "{count}d ago",
   "暂无可靠来源": "No reliable source",
+  "凭据已加密": "Encrypted credentials",
+  "WorkBuddy 登录凭据已加密，本地用量统计不受影响。请在 WorkBuddy「设置 → 套餐与积分」查看剩余额度。": "WorkBuddy sign-in credentials are encrypted. Local usage tracking is unaffected. To check remaining credits, open Settings → Plan & Credits in WorkBuddy.",
   "演示数据": "Demo data",
   "已重置 · 等待刷新": "Reset · awaiting refresh",
   "已重置，等待刷新": "Reset, awaiting refresh",

@@ -1,11 +1,12 @@
 use super::{
-    discover_jsonl, AgentAdapter, JsonlRecords, ParsedScan, ScanDiagnostics, SourceCandidate,
+    discover_jsonl, open_usage_database, AgentAdapter, JsonlRecords, ParsedScan, ScanDiagnostics,
+    SourceCandidate,
 };
 use crate::domain::{ParsedSource, TokenVector, UsageEvent};
 use anyhow::Result;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 /// 腾讯 CodeBuddy Code / WorkBuddy 的会话转录（JSONL），两个产品同一格式：
 /// `~/.codebuddy/projects/<key>/*.jsonl` 与 `~/.workbuddy/projects/**/*.jsonl`。
@@ -18,11 +19,9 @@ use std::path::PathBuf;
 ///
 /// 身份 = `providerData.messageId` → `providerData.traceId` → 顶层 `id`（后者是
 /// 客户端本地序号，须叠加 sessionId 限定作用域）。同一身份渐进更新，分量取最大值
-/// ——与 Claude adapter 同构。老版本 WorkBuddy 的 `workbuddy.db`（SQLite，仅单一
-/// used 总数）不解析，见 coverage_gaps。
+/// ——与 Claude adapter 同构。workbuddy.db 的会话快照只用于核对覆盖范围。
 pub struct WorkbuddyAdapter {
     roots: Vec<PathBuf>,
-    legacy_db: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -171,22 +170,41 @@ impl BuddyUsage {
 impl WorkbuddyAdapter {
     pub fn detected() -> Self {
         let home = dirs::home_dir().unwrap_or_default();
-        let legacy_db = home.join(".workbuddy").join("workbuddy.db");
         Self {
             roots: vec![
                 home.join(".codebuddy").join("projects"),
                 home.join(".workbuddy").join("projects"),
             ],
-            legacy_db: crate::local_file::path_exists(&legacy_db).then_some(legacy_db),
         }
+    }
+
+    /// session_usage.used 可与同一会话的单轮输入重合，不是独立的消耗事件。
+    pub(crate) fn session_inputs(cutoff_ms: i64) -> Result<HashSet<(String, i64)>> {
+        let db = dirs::home_dir()
+            .unwrap_or_default()
+            .join(".workbuddy")
+            .join("workbuddy.db");
+        Self::read_session_inputs(&db, cutoff_ms)
+    }
+
+    fn read_session_inputs(db: &Path, cutoff_ms: i64) -> Result<HashSet<(String, i64)>> {
+        if matches!(crate::local_file::metadata(db), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(HashSet::new());
+        }
+        let connection = open_usage_database(db)?;
+        connection.busy_timeout(std::time::Duration::from_millis(500))?;
+        let mut statement = connection.prepare(
+            "SELECT session_id, used FROM session_usage
+             WHERE used > 0 AND (updated_at >= ?1 OR updated_at IS NULL OR updated_at <= 0)",
+        )?;
+        let rows = statement.query_map([cutoff_ms], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     #[cfg(test)]
     fn with_roots(roots: Vec<PathBuf>) -> Self {
-        Self {
-            roots,
-            legacy_db: None,
-        }
+        Self { roots }
     }
 }
 
@@ -197,22 +215,6 @@ impl AgentAdapter for WorkbuddyAdapter {
 
     fn discover(&self, cutoff_ms: i64) -> Vec<SourceCandidate> {
         discover_jsonl(&self.roots, self.id(), cutoff_ms)
-    }
-
-    fn coverage_gaps(&self) -> Vec<String> {
-        // 老版本 WorkBuddy 把用量写进 SQLite（单一 used 总数，无法拆分量）；
-        // 存在即说明有本版本读不到的历史。
-        self.legacy_db
-            .as_ref()
-            .map(|path| {
-                let path = path.display();
-                crate::i18n::tr!(
-                    "旧版数据库暂不支持读取：{path}",
-                    "The legacy database can't be read yet: {path}"
-                )
-            })
-            .into_iter()
-            .collect()
     }
 
     fn parse(&self, candidate: &SourceCandidate, cutoff_ms: i64) -> Result<ParsedScan> {
@@ -342,6 +344,29 @@ mod tests {
     use super::*;
     use std::fs::File;
     use std::io::Write;
+
+    #[test]
+    fn workbuddy_database_checks_only_recent_positive_usage_and_reports_unknown_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("workbuddy.db");
+        assert!(WorkbuddyAdapter::read_session_inputs(&db, 100)
+            .unwrap()
+            .is_empty());
+        assert!(!db.exists());
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        assert!(WorkbuddyAdapter::read_session_inputs(&db, 100).is_err());
+        writer
+            .execute_batch(
+                "CREATE TABLE session_usage (session_id TEXT, used INTEGER, updated_at INTEGER);
+             INSERT INTO session_usage VALUES
+             ('old', 10, 99), ('empty', 0, 150), ('current', 42, 100), ('undated', 13, NULL);",
+            )
+            .unwrap();
+        assert_eq!(
+            WorkbuddyAdapter::read_session_inputs(&db, 100).unwrap(),
+            HashSet::from([("current".into(), 42), ("undated".into(), 13)])
+        );
+    }
 
     fn parse_lines(name: &str, lines: &[String]) -> ParsedScan {
         parse_lines_with_cutoff(name, lines, i64::MIN)
