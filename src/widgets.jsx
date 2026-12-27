@@ -1417,7 +1417,9 @@ export function CompactWidget({
                             ? `· ${t("正在读取…")}`
                             : snapshot.loadError
                               ? `· ${t("读取失败")}`
-                              : `· ${t("暂无可靠来源")}`}
+                              : agentId === "workbuddy" && entry.note
+                                ? `· ${quotaEmptyCopy(entry, agentId, true)}`
+                                : `· ${t("暂无可靠来源")}`}
                     </small>
                   </span>
                   {/* 展示剩余额度（用户关心的是还能用多少）。快照新鲜度不再

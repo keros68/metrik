@@ -512,18 +512,12 @@ pub fn fetch_kimiwork_quota(timeout: Duration) -> Result<Vec<QuotaSample>> {
     )
 }
 
-// 腾讯 CodeBuddy / WorkBuddy 官方配额（Credits）。桌面客户端把 access token
-// 明文存在 auth `.info` 文件里（同 zcode/kimi 的明文凭据原则：自动读、仅内存
-// 用于一次请求、不入库、错误里不带 token）。接口是逆向自多个开源实现、并已在
+// 腾讯 CodeBuddy / WorkBuddy 官方配额（Credits）。只使用 auth `.info` 中的明文
+// access token，仅在内存中用于请求，不入库，错误里不带 token。接口已在
 // 真机（国内账号）核对：POST /v2/billing/meter/get-user-resource，返回 Accounts[]，
 // 每个套餐有 CycleCapacitySize/Remain，跨套餐求和得总额度/剩余。
 pub fn fetch_workbuddy_quota(timeout: Duration) -> Result<Vec<QuotaSample>> {
-    let cred = resolve_workbuddy_credential().with_context(|| {
-        tr!(
-            "未找到 WorkBuddy/CodeBuddy 的登录凭据（先在客户端登录）",
-            "No WorkBuddy/CodeBuddy sign-in credentials found (sign in to the client first)"
-        )
-    })?;
+    let cred = resolve_workbuddy_credential(&workbuddy_auth_dirs())?;
     let agent = http_agent(timeout);
     let now = chrono::Utc::now();
     let body = serde_json::json!({
@@ -697,16 +691,36 @@ struct BuddyAccount {
 #[derive(Deserialize)]
 struct BuddyAuth {
     #[serde(rename = "accessToken")]
-    access_token: Option<String>,
+    access_token: Option<BuddyToken>,
     domain: Option<String>,
 }
 
-/// 明文凭据文件：CodeBuddyExtension 的 auth 目录下 `*.info`（WorkBuddy 桌面版是
-/// `workbuddy-desktop.info`，CodeBuddy 是 `Tencent-Cloud.coding-copilot.info`）。
-/// 取第一个含 accessToken 的文件。
-fn resolve_workbuddy_credential() -> Option<WorkbuddyCredential> {
-    for dir in workbuddy_auth_dirs() {
-        let Ok(entries) = crate::local_file::read_dir(&dir) else {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BuddyToken {
+    Plain(String),
+    Encrypted {
+        #[serde(rename = "$wbEncrypted")]
+        _marker: serde::de::IgnoredAny,
+        #[serde(rename = "envelope")]
+        _envelope: serde::de::IgnoredAny,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct WorkbuddyEncrypted;
+
+impl std::fmt::Display for WorkbuddyEncrypted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkBuddy credentials are encrypted")
+    }
+}
+
+/// 加密信封只识别字段，继续检查其余 WorkBuddy / CodeBuddy 文件中的明文凭据。
+fn resolve_workbuddy_credential(dirs: &[PathBuf]) -> Result<WorkbuddyCredential> {
+    let mut encrypted = false;
+    for dir in dirs {
+        let Ok(entries) = crate::local_file::read_dir(dir) else {
             continue;
         };
         let mut files: Vec<PathBuf> = entries
@@ -731,9 +745,16 @@ fn resolve_workbuddy_credential() -> Option<WorkbuddyCredential> {
             else {
                 continue;
             };
-            let auth = parsed.auth?;
-            let token = auth.access_token.filter(|value| !value.trim().is_empty())?;
-            return Some(WorkbuddyCredential {
+            let Some(auth) = parsed.auth else { continue };
+            let token = match auth.access_token {
+                Some(BuddyToken::Plain(token)) if !token.trim().is_empty() => token,
+                Some(BuddyToken::Encrypted { .. }) => {
+                    encrypted = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            return Ok(WorkbuddyCredential {
                 access_token: token,
                 uid: parsed
                     .account
@@ -743,7 +764,13 @@ fn resolve_workbuddy_credential() -> Option<WorkbuddyCredential> {
             });
         }
     }
-    None
+    if encrypted {
+        return Err(anyhow::Error::msg(WorkbuddyEncrypted));
+    }
+    bail!(tr!(
+        "未找到 WorkBuddy/CodeBuddy 的登录凭据（先在客户端登录）",
+        "No WorkBuddy/CodeBuddy sign-in credentials found (sign in to the client first)"
+    ))
 }
 
 /// auth 目录候选：
@@ -2318,6 +2345,46 @@ mod tests {
         // 多行但没有 cookie 行：拒绝，不把一坨标头当 cookie。
         assert!(normalize_qoder_cookie_input("Host: x\nAccept: */*").is_none());
         assert!(normalize_qoder_cookie_input("   ").is_none());
+    }
+
+    #[test]
+    fn workbuddy_encrypted_token_is_distinct_from_missing_and_allows_plain_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = [dir.path().to_owned()];
+        let desktop = dir.path().join("workbuddy-desktop.info");
+        for raw in [
+            "{}",
+            r#"{"auth":{"accessToken":" "}}"#,
+            r#"{"auth":{"accessToken":{"envelope":"unknown"}}}"#,
+            r#"{"auth":{"accessToken":{"$wbEncrypted":1}}}"#,
+        ] {
+            std::fs::write(&desktop, raw).unwrap();
+            let error = resolve_workbuddy_credential(&dirs).err().unwrap();
+            assert!(!error.is::<WorkbuddyEncrypted>());
+        }
+        std::fs::write(
+            &desktop,
+            r#"{"auth":{"accessToken":{"$wbEncrypted":1,"envelope":"private"}}}"#,
+        )
+        .unwrap();
+        let error = resolve_workbuddy_credential(&dirs).err().unwrap();
+        assert!(error.is::<WorkbuddyEncrypted>());
+        assert!(!format!("{error:?}").contains("private"));
+
+        std::fs::write(
+            dir.path().join("codebuddy.info"),
+            r#"{"auth":{"accessToken":"fallback"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_workbuddy_credential(&dirs).unwrap().access_token,
+            "fallback"
+        );
+        std::fs::write(&desktop, r#"{"auth":{"accessToken":"desktop"}}"#).unwrap();
+        assert_eq!(
+            resolve_workbuddy_credential(&dirs).unwrap().access_token,
+            "desktop"
+        );
     }
 
     #[test]

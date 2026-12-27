@@ -444,15 +444,51 @@ pub fn scan_and_prune(database_path: &Path, selection: &CollectionSelection) -> 
     let mut connection = storage::open_database(database_path)?;
     let now = Utc::now().timestamp_millis();
     let retention_cutoff = now - Duration::days(RETENTION_DAYS).num_milliseconds();
-    let report = ingest_sources(&mut connection, retention_cutoff, selection)?;
+    let mut report = ingest_sources(&mut connection, retention_cutoff, selection)?;
     storage::prune_missing_sources(&mut connection, |adapter| {
         selection.scans(adapter) && !report.discovery_errors.contains_key(adapter)
     })?;
     storage::prune_old_events(&connection, retention_cutoff)?;
+    // 在清理失效来源后核对，首次扫描和复用已索引日志时都以本机账本为准。
+    if selection.scans("workbuddy") && !report.pending.contains_key("workbuddy") {
+        let covered = WorkbuddyAdapter::session_inputs(retention_cutoff)
+            .and_then(|inputs| workbuddy_inputs_covered(&connection, inputs));
+        if !matches!(covered, Ok(true)) {
+            report.coverage_gaps.insert(
+                "workbuddy".into(),
+                vec![i18n::tr!(
+                    "部分 WorkBuddy 会话用量无法与本地记录核对",
+                    "Some WorkBuddy session usage could not be verified against local records"
+                )],
+            );
+        }
+    }
     // 预先落盘稳定设备标识，避免后续只读连接上的 sync_view 因首次写设置而失败。
     let _ = sync::device_identity(&connection);
     sync::run_sync(&mut connection, now);
     Ok(report)
+}
+
+fn workbuddy_inputs_covered(
+    connection: &Connection,
+    mut inputs: HashSet<(String, i64)>,
+) -> Result<bool> {
+    if inputs.is_empty() {
+        return Ok(true);
+    }
+    // 倒序匹配，最坏遍历保留期内的 WorkBuddy 事件一次。只比较含缓存的输入量。
+    let mut statement = connection.prepare(
+        "SELECT session_id, input_uncached_tokens + cache_read_tokens FROM usage_event
+         WHERE adapter_id = 'workbuddy' ORDER BY occurred_at_ms DESC",
+    )?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    for row in rows {
+        inputs.remove(&row?);
+        if inputs.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn refresh_quotas(
@@ -1416,6 +1452,14 @@ fn query_snapshot_at_inner(
                                     failure.map(|item| item.at_ms),
                                 )
                             }
+                            "workbuddy" if storage::get_flag(connection, quota::WORKBUDDY_ENCRYPTED)? => (
+                                Some(i18n::tr_in!(
+                                    lang,
+                                    "当前凭据格式暂不支持读取官方配额",
+                                    "This credential format is not supported for official quota checks."
+                                )),
+                                None,
+                            ),
                             "deepseek"
                                 if !installed.contains(agent)
                                     && !windows.iter().any(|window| window.view.available) =>
@@ -3225,6 +3269,22 @@ mod tests {
     }
 
     #[test]
+    fn workbuddy_coverage_requires_matching_session_and_input_in_local_events() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../migrations/001_init.sql"))
+            .unwrap();
+        insert_test_session_event(&db, "a", "workbuddy", "s1", 1, None, 10, 30, 0, 5);
+        insert_test_session_event(&db, "b", "codex", "s2", 2, None, 10, 30, 0, 5);
+        let mut inputs = HashSet::from([("s1".into(), 40)]);
+        assert!(workbuddy_inputs_covered(&db, inputs.clone()).unwrap());
+        assert!(!workbuddy_inputs_covered(&db, HashSet::from([("s1".into(), 45)])).unwrap());
+        inputs.insert(("s2".into(), 40));
+        assert!(!workbuddy_inputs_covered(&db, inputs.clone()).unwrap());
+        insert_test_session_event(&db, "c", "workbuddy", "s2", 3, None, 40, 0, 0, 7);
+        assert!(workbuddy_inputs_covered(&db, inputs).unwrap());
+    }
+
+    #[test]
     fn only_selected_sources_report_coverage_gaps() {
         for selected in [["workbuddy", "opencode"], ["codex", "opencode"]] {
             let selection = CollectionSelection::from_ids(selected);
@@ -4776,6 +4836,44 @@ mod tests {
         assert!(!secondary.available);
         assert_eq!(secondary.remaining_percent, 0.0);
         assert_eq!(secondary.quality, "unavailable");
+    }
+
+    #[test]
+    #[ignore = "requires recent WorkBuddy usage, matching session_usage and encrypted credentials only"]
+    fn live_workbuddy_encrypted_quota_keeps_local_usage() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("usage.sqlite3");
+        let selection = CollectionSelection::from_ids(["workbuddy"]);
+        let report = scan_and_prune(&database, &selection).unwrap();
+        assert!(!report.coverage_gaps.contains_key("workbuddy"));
+        let before = read_snapshot(&database, "month", report).unwrap();
+        assert!(before.total_tokens > 0);
+        assert!(before
+            .sources
+            .iter()
+            .any(|s| s.id == "workbuddy-local" && s.quality == "exact"));
+        let rescan = scan_and_prune(&database, &selection).unwrap();
+        assert!(!rescan.coverage_gaps.contains_key("workbuddy"));
+        assert_eq!(
+            read_snapshot(&database, "month", rescan)
+                .unwrap()
+                .total_tokens,
+            before.total_tokens
+        );
+        let cache = quota::QuotaCache::default();
+        for force in [true, false] {
+            refresh_quotas(&database, &cache, force, &selection).unwrap();
+            let snapshot =
+                read_snapshot(&database, "month", ScanReport::for_selection(&selection)).unwrap();
+            let entry = snapshot
+                .agent_quotas
+                .iter()
+                .find(|q| q.agent == "workbuddy")
+                .unwrap();
+            assert!(entry.windows.is_empty());
+            assert!(entry.note.is_some());
+            assert_eq!(snapshot.total_tokens, before.total_tokens);
+        }
     }
 
     #[test]

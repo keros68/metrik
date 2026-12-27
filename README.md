@@ -42,7 +42,7 @@ Metrik 是基于 Tauri 2 的桌面应用，支持 Windows、macOS 与 Ubuntu 24.
 | Kimi（含桌面版 Kimi Work） | `~/.kimi-code`、`~/.kimi`、kimi-desktop 数据目录 | ✅ 5 小时、每周、月度 |
 | OpenCode | `~/.local/share/opencode/storage` | ✅ Go 订阅（OpenCode / pi 的 auth.json） |
 | Antigravity | 桌面版、IDE 和 CLI（`agy`）的本地会话库，旧版 IDE 使用语言服务 RPC | ✅ CLI 状态栏钩子 |
-| WorkBuddy / CodeBuddy | `~/.codebuddy/projects`、`~/.workbuddy/projects` | ✅ 官方 Credits |
+| WorkBuddy / CodeBuddy | `~/.codebuddy/projects`、`~/.workbuddy/projects` | 官方 Credits（仅支持明文登录凭据） |
 | Qoder | — | ✅ 官方 Credits |
 | Grok Build | `~/.grok/sessions/**/updates.jsonl` | ✅ 周 Credits（CLI 日志快照） |
 | Grok Bot | — | ✅ 共享额度池·周窗口（设置中开启，仅 Windows） |

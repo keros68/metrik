@@ -130,6 +130,9 @@ change.
   kimi-code kernel and writes the same wire.jsonl under its daimon runtime
   home, with project attribution from its session index. The monthly OMNI
   cycle remains visible; gift and booster balances remain hidden.
+- WorkBuddy reads official credits only with an existing plaintext sign-in
+  token. If only an encrypted token is available, explain the limitation
+  without decrypting it. Local usage stays independent of sign-in format.
 - Qoder, QoderWork, and Qoder CLI are one visible `Qoder` quota identity.
   Their account-level Credits are shared, so they must never create separate
   agent counters or be summed. Qoder CLI's local telemetry is not a token

@@ -96,6 +96,13 @@ below the current parser version; the next scan re-derives the attribution
 from the validated summaries. An app setting keys this repair so it runs at
 most once per ledger.
 
+WorkBuddy usage comes from session transcripts. The `session_usage.used`
+snapshot in `workbuddy.db` can match a single turn's input, including cache
+reads. It never adds tokens to the ledger. After pruning, Metrik checks
+positive snapshots within the retention period against local WorkBuddy events
+by session ID and input count. An unmatched snapshot or unreadable database
+marks coverage as partial.
+
 ### Replayed history is not new usage
 
 Two sources replay counters that are already ledgered elsewhere. Counting them is the single most expensive class of bug in this system, because the totals stay plausible:
